@@ -1,0 +1,770 @@
+use eframe::egui::{self, Color32, Context, Frame, Key, Margin, Ui};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+use bt_wind::{Engine, EngineEvent, TaskView};
+
+use super::{
+    dialogs::{AddDialog, AddTab, DeleteDialog},
+    settings::SettingsForm,
+    theme,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    All,
+    Downloading,
+    Completed,
+    Paused,
+    Settings,
+}
+
+impl Page {
+    pub fn title(self) -> &'static str {
+        match self {
+            Page::All => "全部任务",
+            Page::Downloading => "正在下载",
+            Page::Completed => "已完成",
+            Page::Paused => "已暂停",
+            Page::Settings => "设置",
+        }
+    }
+
+    pub fn subtitle(self) -> &'static str {
+        match self {
+            Page::All => "所有下载任务都在这里，干净、专注、不打扰",
+            Page::Downloading => "实时查看下载速度、进度与连接节点",
+            Page::Completed => "已经下载完成的文件，随时打开所在文件夹",
+            Page::Paused => "暂停中的任务可以随时继续",
+            Page::Settings => "下载位置、全局限速与网络连接",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Error,
+    Info,
+}
+
+pub struct Toast {
+    pub message: String,
+    pub kind: ToastKind,
+    pub created: Instant,
+    pub duration: Duration,
+}
+
+pub struct BtWindApp {
+    pub(crate) engine: Engine,
+    pub(crate) tasks: Vec<TaskView>,
+    pub(crate) page: Page,
+    pub(crate) search: String,
+    pub(crate) quick_add: String,
+    pub(crate) selected_hash: Option<String>,
+    pub(crate) add_dialog: Option<AddDialog>,
+    pub(crate) delete_dialog: Option<DeleteDialog>,
+    pub(crate) settings_form: SettingsForm,
+    pub(crate) pending_labels: Vec<String>,
+    pub(crate) toast: Option<Toast>,
+    pub(crate) last_refresh: Instant,
+    pub(crate) force_refresh: bool,
+    pub(crate) active_listen_port: Option<u16>,
+    /// 启动时保存的网络配置，用于判断端口 / DHT 修改是否需要重启。
+    pub(crate) boot_listen_port: u16,
+    pub(crate) boot_dht_enabled: bool,
+    /// 仅用于界面预览和视觉走查：为 true 时不再从引擎同步任务和事件。
+    pub(crate) preview_static: bool,
+    /// 仅用于预览拖放遮罩：强制显示拖放提示层。
+    #[cfg(debug_assertions)]
+    pub(crate) preview_drop_overlay: bool,
+}
+
+impl BtWindApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, engine: Engine) -> Self {
+        Self::from_engine(&cc.egui_ctx, engine)
+    }
+
+    pub(crate) fn from_engine(ctx: &Context, engine: Engine) -> Self {
+        theme::install(ctx);
+        let settings = engine.settings();
+        let active_listen_port = engine.listening_port();
+        let tasks = engine.snapshot();
+        Self {
+            boot_listen_port: settings.listen_port,
+            boot_dht_enabled: settings.dht_enabled,
+            settings_form: SettingsForm::from_settings(&settings),
+            engine,
+            tasks,
+            page: Page::All,
+            search: String::new(),
+            quick_add: String::new(),
+            selected_hash: None,
+            add_dialog: None,
+            delete_dialog: None,
+            pending_labels: Vec::new(),
+            toast: None,
+            last_refresh: Instant::now(),
+            force_refresh: false,
+            active_listen_port,
+            preview_static: false,
+            #[cfg(debug_assertions)]
+            preview_drop_overlay: false,
+        }
+    }
+
+    pub(crate) fn toast(&mut self, message: impl Into<String>, kind: ToastKind) {
+        let duration = match kind {
+            ToastKind::Error => Duration::from_secs(6),
+            _ => Duration::from_millis(3600),
+        };
+        self.toast = Some(Toast {
+            message: message.into(),
+            kind,
+            created: Instant::now(),
+            duration,
+        });
+    }
+
+    pub(crate) fn navigate_to(&mut self, page: Page) {
+        if page == Page::Settings && self.page != Page::Settings {
+            self.settings_form = SettingsForm::from_settings(&self.engine.settings());
+        }
+        self.page = page;
+    }
+
+    pub(crate) fn active_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status.is_active()).count()
+    }
+
+    pub(crate) fn completed_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status.is_completed()).count()
+    }
+
+    pub(crate) fn paused_count(&self) -> usize {
+        self.tasks.iter().filter(|t| t.status.is_paused()).count()
+    }
+
+    pub(crate) fn total_download_bps(&self) -> u64 {
+        self.tasks.iter().map(|t| t.download_bps).sum()
+    }
+
+    pub(crate) fn total_upload_bps(&self) -> u64 {
+        self.tasks.iter().map(|t| t.upload_bps).sum()
+    }
+
+    pub(crate) fn selected_task(&self) -> Option<TaskView> {
+        let hash = self.selected_hash.as_deref()?;
+        self.tasks.iter().find(|t| t.info_hash == hash).cloned()
+    }
+
+    pub(crate) fn filtered_tasks(&self) -> Vec<TaskView> {
+        let query = self.search.trim().to_lowercase();
+        let mut tasks: Vec<TaskView> = self
+            .tasks
+            .iter()
+            .filter(|task| match self.page {
+                Page::All | Page::Settings => true,
+                Page::Downloading => task.status.is_active(),
+                Page::Completed => task.status.is_completed(),
+                Page::Paused => task.status.is_paused(),
+            })
+            .filter(|task| {
+                if query.is_empty() {
+                    true
+                } else {
+                    task.name.to_lowercase().contains(&query)
+                        || task.info_hash.to_lowercase().contains(&query)
+                }
+            })
+            .cloned()
+            .collect();
+        // 新添加的任务始终显示在最上方。
+        tasks.sort_by_key(|task| std::cmp::Reverse(task.id));
+        tasks
+    }
+
+    fn refresh_tasks(&mut self, force: bool) {
+        if force || self.force_refresh || self.last_refresh.elapsed() >= Duration::from_millis(300) {
+            self.tasks = self.engine.snapshot();
+            self.last_refresh = Instant::now();
+            self.force_refresh = false;
+            if let Some(hash) = self.selected_hash.as_deref() {
+                if !self.tasks.iter().any(|t| t.info_hash == hash) {
+                    self.selected_hash = None;
+                }
+            }
+            if let Some(target) = self.delete_dialog.as_ref() {
+                if !self.tasks.iter().any(|t| t.info_hash == target.hash) {
+                    self.delete_dialog = None;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_events(&mut self) {
+        let events = self.engine.drain_events();
+        for event in events {
+            match event {
+                EngineEvent::TaskAdded {
+                    info_hash,
+                    name,
+                    already_managed,
+                } => {
+                    if !self.pending_labels.is_empty() {
+                        self.pending_labels.remove(0);
+                    }
+                    if already_managed {
+                        self.toast(format!("“{name}” 已经在任务列表中"), ToastKind::Info);
+                        self.selected_hash = Some(info_hash);
+                    } else {
+                        self.toast(format!("已添加任务：{name}"), ToastKind::Success);
+                    }
+                    self.force_refresh = true;
+                }
+                EngineEvent::AddFailed { message } => {
+                    if !self.pending_labels.is_empty() {
+                        self.pending_labels.remove(0);
+                    }
+                    self.toast(message, ToastKind::Error);
+                }
+                EngineEvent::TaskDeleted { info_hash } => {
+                    if self.selected_hash.as_deref() == Some(info_hash.as_str()) {
+                        self.selected_hash = None;
+                    }
+                    self.toast("任务已删除", ToastKind::Info);
+                    self.force_refresh = true;
+                }
+                EngineEvent::ActionFailed { action, message } => {
+                    self.toast(format!("{action}失败：{message}"), ToastKind::Error);
+                }
+                EngineEvent::Notice { message } => {
+                    self.toast(message, ToastKind::Info);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn submit_quick_add(&mut self) {
+        let text = self.quick_add.trim().to_string();
+        if text.is_empty() {
+            self.toast("请先粘贴磁力链接或输入 40 位特征码", ToastKind::Info);
+            return;
+        }
+        let is_magnet = text.starts_with("magnet:")
+            || (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()));
+        if !is_magnet {
+            if text.starts_with("http://") || text.starts_with("https://") {
+                self.toast(
+                    "暂不支持网页种子链接，请下载 .torrent 文件后打开或拖入窗口",
+                    ToastKind::Info,
+                );
+            } else {
+                self.toast(
+                    "链接格式不正确：请输入 magnet 磁力链接或 40 位 BTv1 特征码",
+                    ToastKind::Error,
+                );
+            }
+            return;
+        }
+
+        self.quick_add.clear();
+        self.pending_labels.push("正在解析磁力链接".to_string());
+        self.page = Page::All;
+        let target = self.engine.download_dir();
+        self.engine.add_magnet(text, target, false);
+        self.force_refresh = true;
+    }
+
+    pub(crate) fn pick_and_add_torrent(&mut self) {
+        let start_dir = self.engine.download_dir();
+        let picked = rfd::FileDialog::new()
+            .set_title("选择 .torrent 种子文件")
+            .set_directory(&start_dir)
+            .add_filter("BitTorrent 种子文件", &["torrent"])
+            .pick_file();
+        if let Some(path) = picked {
+            let target = self.engine.download_dir();
+            self.enqueue_torrent_file(&path, target, false);
+        }
+    }
+
+    pub(crate) fn enqueue_torrent_file(&mut self, path: &Path, target_dir: PathBuf, paused: bool) {
+        match read_torrent_file(path) {
+            Ok((name, bytes)) => {
+                self.pending_labels.push(format!("正在添加种子：{name}"));
+                self.engine.add_torrent(bytes, target_dir, paused);
+                self.force_refresh = true;
+            }
+            Err(message) => self.toast(message, ToastKind::Error),
+        }
+    }
+
+    pub(crate) fn open_add_dialog(&mut self, torrent_path: Option<PathBuf>) {
+        let mut dialog = AddDialog::new(&self.engine.download_dir());
+        if let Some(path) = torrent_path {
+            if let Err(message) = dialog.set_torrent_file(&path) {
+                self.toast(message, ToastKind::Error);
+            }
+        }
+        self.add_dialog = Some(dialog);
+    }
+
+    pub(crate) fn confirm_add_dialog(&mut self) {
+        let Some(mut dialog) = self.add_dialog.take() else {
+            return;
+        };
+
+        let target_raw = dialog.target_dir.trim().to_string();
+        let target_dir = if target_raw.is_empty() {
+            self.engine.download_dir()
+        } else {
+            PathBuf::from(&target_raw)
+        };
+        if let Err(err) = bt_wind::Settings::validate_download_dir(&target_dir) {
+            dialog.error = Some(format!("{err:#}"));
+            self.add_dialog = Some(dialog);
+            return;
+        }
+
+        match dialog.tab {
+            AddTab::Magnet => {
+                let text = dialog.magnet_text.trim().to_string();
+                if text.is_empty() {
+                    dialog.error = Some("请粘贴磁力链接或输入 40 位特征码".to_string());
+                    self.add_dialog = Some(dialog);
+                    return;
+                }
+                let looks_valid = text.starts_with("magnet:")
+                    || (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()));
+                if !looks_valid {
+                    dialog.error =
+                        Some("请输入以 magnet: 开头的磁力链接，或 40 位 BTv1 特征码".to_string());
+                    self.add_dialog = Some(dialog);
+                    return;
+                }
+                self.pending_labels
+                    .push("正在解析磁力链接".to_string());
+                self.page = Page::All;
+                self.engine
+                    .add_magnet(text, target_dir, !dialog.start_now);
+            }
+            AddTab::Torrent => {
+                let Some(bytes) = dialog.torrent_bytes.take() else {
+                    dialog.error = Some("请先选择一个 .torrent 种子文件".to_string());
+                    self.add_dialog = Some(dialog);
+                    return;
+                };
+                let name = dialog
+                    .torrent_name
+                    .clone()
+                    .unwrap_or_else(|| "种子文件".to_string());
+                self.pending_labels.push(format!("正在添加种子：{name}"));
+                self.page = Page::All;
+                self.engine.add_torrent(bytes, target_dir, !dialog.start_now);
+            }
+        }
+        self.force_refresh = true;
+    }
+
+    pub(crate) fn request_delete(&mut self, task: &TaskView) {
+        self.delete_dialog = Some(DeleteDialog {
+            hash: task.info_hash.clone(),
+            name: task.name.clone(),
+            delete_files: false,
+        });
+    }
+
+    pub(crate) fn confirm_delete_dialog(&mut self) {
+        let Some(dialog) = self.delete_dialog.take() else {
+            return;
+        };
+        self.engine.delete_task(dialog.hash, dialog.delete_files);
+    }
+
+    pub(crate) fn open_task_folder(&mut self, task: &TaskView) {
+        let target = if task.content_path.exists() {
+            task.content_path.clone()
+        } else {
+            let mut fallback = task.content_path.parent();
+            let mut chosen = None;
+            while let Some(path) = fallback {
+                if path.exists() {
+                    chosen = Some(path.to_path_buf());
+                    break;
+                }
+                fallback = path.parent();
+            }
+            chosen.unwrap_or_else(|| self.engine.download_dir())
+        };
+        open_in_file_manager(&target);
+    }
+
+    pub(crate) fn handle_shortcuts(&mut self, ctx: &Context) {
+        let (new_task, escape) = ctx.input(|i| {
+            (
+                i.modifiers.command && i.key_pressed(Key::N),
+                i.key_pressed(Key::Escape),
+            )
+        });
+        if new_task && self.add_dialog.is_none() && self.delete_dialog.is_none() {
+            self.open_add_dialog(None);
+        }
+        if escape {
+            if self.add_dialog.is_some() {
+                self.add_dialog = None;
+            } else if self.delete_dialog.is_some() {
+                self.delete_dialog = None;
+            } else if self.selected_hash.is_some() {
+                self.selected_hash = None;
+            } else if self.page == Page::Settings {
+                self.navigate_to(Page::All);
+            }
+        }
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &Context) {
+        let dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
+        if dropped.is_empty() || self.delete_dialog.is_some() {
+            return;
+        }
+        for file in dropped {
+            let path = file.path().to_path_buf();
+            self.handle_dropped_path(&path);
+        }
+    }
+
+    /// 处理单个被拖入窗口的文件路径。
+    pub(crate) fn handle_dropped_path(&mut self, path: &Path) {
+        if is_torrent_path(path) {
+            if let Some(dialog) = self.add_dialog.as_mut() {
+                if let Err(message) = dialog.set_torrent_file(path) {
+                    self.toast(message, ToastKind::Error);
+                }
+            } else {
+                let target = self.engine.download_dir();
+                self.enqueue_torrent_file(path, target, false);
+            }
+        } else {
+            self.toast(
+                "仅支持拖入 .torrent 种子文件；磁力链接请粘贴到输入框",
+                ToastKind::Info,
+            );
+        }
+    }
+
+    fn show_drop_overlay(&self, ctx: &Context) {
+        let hovering = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        #[cfg(debug_assertions)]
+        let hovering = hovering || self.preview_drop_overlay;
+        if !hovering {
+            return;
+        }
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("drop_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(screen);
+                let (rect, _) = ui.allocate_exact_size(screen.size(), egui::Sense::hover());
+                let painter = ui.painter();
+                painter.rect_filled(rect, 0, Color32::from_rgba_unmultiplied(11, 20, 38, 190));
+                let inset = rect.shrink(34.0);
+                painter.rect_filled(inset, 24, Color32::from_rgba_unmultiplied(43, 110, 255, 28));
+                painter.rect_stroke(
+                    inset,
+                    24,
+                    egui::Stroke::new(2.0, theme::SIDEBAR_ACCENT),
+                    egui::StrokeKind::Inside,
+                );
+                let icon_rect = egui::Rect::from_center_size(
+                    egui::pos2(inset.center().x, inset.center().y - 44.0),
+                    egui::vec2(56.0, 56.0),
+                );
+                painter.rect_filled(icon_rect, 18, theme::PRIMARY);
+                super::icons::paint(
+                    painter,
+                    icon_rect.shrink(15.0),
+                    super::icons::Icon::Upload,
+                    Color32::WHITE,
+                    2.0,
+                );
+                painter.text(
+                    egui::pos2(inset.center().x, inset.center().y + 34.0),
+                    egui::Align2::CENTER_CENTER,
+                    "松开鼠标，添加 .torrent 种子",
+                    theme::bold_font(22.0),
+                    Color32::WHITE,
+                );
+                painter.text(
+                    egui::pos2(inset.center().x, inset.center().y + 68.0),
+                    egui::Align2::CENTER_CENTER,
+                    "支持一次拖入多个种子文件，将保存到默认下载目录并立即开始",
+                    theme::font(14.0),
+                    Color32::from_rgb(196, 209, 232),
+                );
+            });
+    }
+
+    /// 顶栏：标题、搜索框与“新建下载”。
+    pub(crate) fn show_page_header(&mut self, ui: &mut Ui) {
+        let page = self.page;
+        let title = page.title();
+        let subtitle = page.subtitle();
+        let width = ui.available_width();
+
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
+                ui.label(theme::bold(title, 26.0, theme::TEXT));
+                // 详情面板打开或窗口较窄时隐藏副标题，避免挤压搜索框与操作按钮。
+                if width >= 640.0 {
+                    ui.label(theme::text(subtitle, 13.0, theme::TEXT_SUB));
+                }
+            });
+
+            if page != Page::Settings {
+                let search_w = if width >= 860.0 { 206.0 } else { 156.0 };
+                let new_w = 122.0;
+                let needed = search_w + new_w + 12.0;
+                let spacer = (ui.available_width() - needed).max(8.0);
+                ui.add_space(spacer);
+
+                // 搜索框（图标 + 透明输入框）
+                let (search_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(search_w, 38.0), egui::Sense::hover());
+                ui.painter().rect_filled(search_rect, 10, theme::SURFACE);
+                ui.painter().rect_stroke(
+                    search_rect,
+                    10,
+                    egui::Stroke::new(1.0, theme::BORDER),
+                    egui::StrokeKind::Inside,
+                );
+                super::icons::paint(
+                    ui.painter(),
+                    egui::Rect::from_center_size(
+                        egui::pos2(search_rect.left() + 19.0, search_rect.center().y),
+                        egui::vec2(15.0, 15.0),
+                    ),
+                    super::icons::Icon::Search,
+                    theme::TEXT_MUTED,
+                    1.7,
+                );
+                let input_rect = egui::Rect::from_min_max(
+                    egui::pos2(search_rect.left() + 32.0, search_rect.top() + 6.0),
+                    egui::pos2(search_rect.right() - 10.0, search_rect.bottom() - 6.0),
+                );
+                let search_id = ui.scope_id().with("header_search");
+                let resp = ui.put(
+                    input_rect,
+                    egui::TextEdit::singleline(&mut self.search)
+                        .id(search_id)
+                        .frame(Frame::NONE)
+                        .margin(Margin::same(0))
+                        .desired_width(f32::INFINITY)
+                        .hint_text(theme::text("搜索任务", 13.5, theme::TEXT_MUTED))
+                        .font(theme::font(13.5)),
+                );
+                if resp.has_focus() {
+                    ui.painter().rect_stroke(
+                        search_rect,
+                        10,
+                        egui::Stroke::new(1.5, theme::PRIMARY),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+
+                ui.add_space(4.0);
+                let (btn_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(new_w, 38.0), egui::Sense::hover());
+                let btn_id = ui.scope_id().with("header_new_task");
+                let clicked = super::widgets::button_at(
+                    ui,
+                    btn_rect,
+                    btn_id,
+                    "新建下载",
+                    Some(super::icons::Icon::Plus),
+                    super::widgets::ButtonKind::Primary,
+                    true,
+                )
+                .on_hover_text("添加磁力链接或 .torrent 文件（Ctrl+N）")
+                .clicked();
+                if clicked {
+                    self.open_add_dialog(None);
+                }
+            }
+        });
+    }
+
+    /// 在窗口最上层绘制 Toast。
+    pub(crate) fn show_toast(&mut self, ctx: &Context) {
+        let Some(toast) = self.toast.as_ref() else {
+            return;
+        };
+        let (accent, icon) = match toast.kind {
+            ToastKind::Success => (theme::TEAL, super::icons::Icon::CheckCircle),
+            ToastKind::Error => (Color32::from_rgb(255, 122, 126), super::icons::Icon::Alert),
+            ToastKind::Info => (Color32::from_rgb(122, 170, 255), super::icons::Icon::Info),
+        };
+        let message = toast.message.clone();
+        egui::Area::new(egui::Id::unique("toast_area"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::RIGHT_BOTTOM, [-22.0, -20.0])
+            .interactable(false)
+            .show(ctx, |ui| {
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 30, 52, 246))
+                    .corner_radius(12)
+                    .inner_margin(Margin::symmetric(14, 11))
+                    .shadow(egui::Shadow {
+                        offset: [0, 8],
+                        blur: 28,
+                        spread: 0,
+                        color: Color32::from_black_alpha(55),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_max_width(430.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(egui::vec2(18.0, 18.0), egui::Sense::hover());
+                            super::icons::paint(ui.painter(), icon_rect, icon, accent, 1.8);
+                            ui.add(
+                                egui::Label::new(theme::text(message, 13.5, Color32::WHITE))
+                                    .wrap(),
+                            );
+                        });
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(200));
+    }
+}
+
+impl BtWindApp {
+    /// 绘制整个应用界面（一帧）。脱离 eframe 也能在测试中直接驱动。
+    pub(crate) fn show_ui(&mut self, ui: &mut Ui) {
+        let ctx = ui.ctx().clone();
+
+        self.handle_shortcuts(&ctx);
+        self.handle_dropped_files(&ctx);
+        if !self.preview_static {
+            self.handle_events();
+            self.refresh_tasks(false);
+            if self
+                .toast
+                .as_ref()
+                .is_some_and(|toast| toast.created.elapsed() >= toast.duration)
+            {
+                self.toast = None;
+            }
+        }
+
+        egui::Panel::left("sidebar")
+            .exact_size(theme::SIDEBAR_W)
+            .resizable(false)
+            .show_separator_line(false)
+            .frame(
+                Frame::new()
+                    .fill(theme::SIDEBAR_BG)
+                    .inner_margin(Margin::same(0)),
+            )
+            .show(ui, |ui| {
+                self.show_sidebar(ui);
+            });
+
+        let show_details = self.page != Page::Settings && self.selected_task().is_some();
+        if show_details {
+            egui::Panel::right("details_panel")
+                .exact_size(theme::DETAILS_W)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(
+                    Frame::new()
+                        .fill(theme::SURFACE)
+                        .inner_margin(Margin::same(0)),
+                )
+                .show(ui, |ui| {
+                    self.show_details_panel(ui);
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(theme::BG)
+                    .inner_margin(Margin::same(0)),
+            )
+            .show(ui, |ui| {
+                if self.page == Page::Settings {
+                    self.show_settings_page(ui);
+                } else {
+                    self.show_tasks_page(ui);
+                }
+            });
+
+        self.show_add_dialog(&ctx);
+        self.show_delete_dialog(&ctx);
+        self.show_toast(&ctx);
+        self.show_drop_overlay(&ctx);
+
+        // 有任务在下载或后台解析时提高刷新率，让进度高光与旋转图标更顺滑。
+        let busy = self.active_count() > 0 || !self.pending_labels.is_empty();
+        let interval = if busy { 80 } else { 250 };
+        ctx.request_repaint_after(Duration::from_millis(interval));
+    }
+}
+
+impl eframe::App for BtWindApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.show_ui(ui);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        theme::BG.to_normalized_gamma_f32()
+    }
+}
+
+pub fn is_torrent_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
+}
+
+pub fn read_torrent_file(path: &Path) -> Result<(String, Vec<u8>), String> {
+    if !is_torrent_path(path) {
+        return Err("请选择 .torrent 格式的种子文件".to_string());
+    }
+    let meta = fs::metadata(path).map_err(|err| format!("无法读取种子文件：{err}"))?;
+    if !meta.is_file() {
+        return Err("所选路径不是文件".to_string());
+    }
+    if meta.len() > 32 * 1024 * 1024 {
+        return Err("种子文件过大（超过 32 MB），无法添加".to_string());
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("未命名.torrent")
+        .to_string();
+    let bytes = fs::read(path).map_err(|err| format!("读取种子文件失败：{err}"))?;
+    Ok((name, bytes))
+}
+
+pub fn open_in_file_manager(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer").arg(path).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}

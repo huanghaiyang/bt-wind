@@ -1,0 +1,556 @@
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use bt_wind::{Engine, Settings};
+use eframe::egui::{
+    Context, DroppedFile, DroppedFileHandle, Event, Key, Modifiers, PointerButton, Pos2, RawInput,
+    Rect, vec2,
+};
+
+use super::{BtWindApp, app::Page, dialogs::AddTab};
+
+const SCREEN_W: f32 = 1280.0;
+const SCREEN_H: f32 = 820.0;
+
+/// 无头 UI 测试驱动：直接跑 `BtWindApp::show_ui`，通过 `RawInput` 注入鼠标、键盘与拖放事件。
+struct Harness {
+    ctx: Context,
+    app: BtWindApp,
+    time: f64,
+    screen: Rect,
+}
+
+impl Harness {
+    fn new(name: &str) -> Self {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("ui-{name}"));
+        let _ = fs::remove_dir_all(&root);
+        let downloads = root.join("downloads");
+        fs::create_dir_all(&downloads).unwrap();
+        let settings = Settings {
+            download_dir: downloads,
+            listen_port: 0,
+            dht_enabled: false,
+            stop_seeding: true,
+            ..Default::default()
+        };
+        let engine = Engine::new(root.join("data"), settings).expect("engine should start");
+        let ctx = Context::default();
+        let app = BtWindApp::from_engine(&ctx, engine);
+        let mut harness = Self {
+            ctx,
+            app,
+            time: 0.0,
+            screen: Rect::from_min_size(Pos2::ZERO, vec2(SCREEN_W, SCREEN_H)),
+        };
+        harness.idle_frames(3);
+        harness
+    }
+
+    fn frame(&mut self, events: Vec<Event>, dropped: Vec<DroppedFileHandle>) {
+        self.time += 1.0 / 60.0;
+        let input = RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            events,
+            dropped_files: dropped,
+            ..Default::default()
+        };
+        let out = self.ctx.run_ui(input, |ui| self.app.show_ui(ui));
+        // 无头测试不应用纹理增量，否则会触发 epaint 纹理断言。
+        out.drop_without_applying_deltas();
+    }
+
+    fn idle(&mut self) {
+        self.frame(vec![], vec![]);
+    }
+
+    fn idle_frames(&mut self, count: usize) {
+        for _ in 0..count {
+            self.idle();
+        }
+    }
+
+    fn pointer_button(&mut self, pos: Pos2, pressed: bool) {
+        self.frame(
+            vec![Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![],
+        );
+    }
+
+    fn click(&mut self, x: f32, y: f32) {
+        let pos = Pos2::new(x, y);
+        self.frame(vec![Event::PointerMoved(pos)], vec![]);
+        self.pointer_button(pos, true);
+        self.pointer_button(pos, false);
+        self.idle();
+    }
+
+    fn press_key(&mut self, key: Key) {
+        self.frame(
+            vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![],
+        );
+        self.frame(
+            vec![Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            vec![],
+        );
+    }
+
+    fn shortcut(&mut self, key: Key, modifiers: Modifiers) {
+        self.frame(
+            vec![
+                Event::ModifiersChanged(modifiers),
+                Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            vec![],
+        );
+        self.idle();
+        self.frame(
+            vec![
+                Event::Key {
+                    key,
+                    physical_key: Some(key),
+                    pressed: false,
+                    repeat: false,
+                    modifiers,
+                },
+                Event::ModifiersChanged(Modifiers::NONE),
+            ],
+            vec![],
+        );
+        self.idle();
+    }
+
+    fn type_text(&mut self, text: &str) {
+        self.frame(vec![Event::Text(text.to_string())], vec![]);
+        self.idle();
+    }
+
+    fn drop_file(&mut self, path: &Path) {
+        let handle: DroppedFileHandle = Arc::new(TestDroppedFile {
+            path: path.to_path_buf(),
+        });
+        self.frame(vec![], vec![handle]);
+        self.idle();
+    }
+
+    fn wait_for(&mut self, timeout: Duration, what: &str, pred: impl Fn(&BtWindApp) -> bool) {
+        let start = Instant::now();
+        loop {
+            if pred(&self.app) {
+                return;
+            }
+            assert!(
+                start.elapsed() < timeout,
+                "等待超时：{what}（已完成 {} 帧）",
+                (self.time * 60.0) as u32
+            );
+            self.idle();
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+#[derive(Debug)]
+struct TestDroppedFile {
+    path: PathBuf,
+}
+
+impl DroppedFile for TestDroppedFile {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn bytes(&self) -> Result<Vec<u8>, String> {
+        fs::read(&self.path).map_err(|err| err.to_string())
+    }
+}
+
+/// 生成一个合法的单文件 BTv1 种子（2 KiB，一个 16 KiB 分片）。
+fn write_test_torrent(path: &Path) {
+    let info_name = "ui-drop-test.bin";
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"d4:infod6:lengthi2048e4:name");
+    bytes.extend_from_slice(format!("{}:", info_name.len()).as_bytes());
+    bytes.extend_from_slice(info_name.as_bytes());
+    bytes.extend_from_slice(b"12:piece lengthi16384e6:pieces20:");
+    bytes.extend(std::iter::repeat_n(b'a', 20));
+    // info 字典结束 + 顶层字典结束
+    bytes.extend_from_slice(b"ee");
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn sidebar_navigation_switches_pages() {
+    let mut h = Harness::new("nav");
+    assert_eq!(h.app.page, Page::All);
+
+    h.click(114.0, 411.0);
+    assert_eq!(h.app.page, Page::Settings, "点击侧栏“设置”应切到设置页");
+
+    h.click(114.0, 257.0);
+    assert_eq!(h.app.page, Page::Completed);
+
+    h.click(114.0, 309.0);
+    assert_eq!(h.app.page, Page::Paused);
+
+    h.click(114.0, 205.0);
+    assert_eq!(h.app.page, Page::Downloading);
+
+    h.click(114.0, 153.0);
+    assert_eq!(h.app.page, Page::All);
+}
+
+#[test]
+fn shortcuts_open_and_close_dialogs() {
+    let mut h = Harness::new("shortcuts");
+
+    h.shortcut(Key::N, Modifiers::COMMAND);
+    assert!(h.app.add_dialog.is_some(), "Ctrl+N 应打开新建下载弹窗");
+
+    h.press_key(Key::Escape);
+    assert!(h.app.add_dialog.is_none(), "Esc 应关闭新建下载弹窗");
+
+    // 先选中一个任务打开详情，再验证 Esc 依次关闭详情。
+    h.app.selected_hash = Some("abc".repeat(13) + "ab");
+    h.idle_frames(2);
+    h.press_key(Key::Escape);
+    assert!(h.app.selected_hash.is_none(), "Esc 应关闭任务详情面板");
+}
+
+#[test]
+fn quick_add_validates_input_and_enter_submits() {
+    let mut h = Harness::new("quick-add");
+
+    // 点击输入框获得焦点后直接输入并回车。
+    h.click(600.0, 129.0);
+    h.type_text("https://example.com/a.torrent");
+    h.press_key(Key::Enter);
+    h.idle_frames(2);
+    let toast = h.app.toast.as_ref().expect("输入网页链接应给出提示");
+    assert!(
+        toast.message.contains("暂不支持网页种子链接"),
+        "unexpected toast: {}",
+        toast.message
+    );
+    assert!(h.app.pending_labels.is_empty());
+    assert_eq!(h.app.quick_add, "https://example.com/a.torrent");
+
+    // 清空后点击“解析下载”按钮：空内容提示。
+    h.app.quick_add.clear();
+    h.idle();
+    h.click(1091.0, 129.0);
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("请先粘贴磁力链接")),
+        "空输入点击解析应提示先粘贴链接"
+    );
+
+    // 非法格式：错误提示，不产生后台任务。
+    h.app.quick_add = "not-a-valid-link".to_string();
+    h.idle();
+    h.click(1091.0, 129.0);
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("链接格式不正确")),
+        "非法输入应提示格式不正确"
+    );
+    assert!(h.app.pending_labels.is_empty());
+
+    // 合法磁力链接：清空输入框并进入后台解析。
+    h.app.quick_add =
+        "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=ui-test".to_string();
+    h.idle();
+    h.click(1091.0, 129.0);
+    assert!(h.app.quick_add.is_empty(), "提交后输入框应清空");
+    assert_eq!(h.app.pending_labels.len(), 1, "应出现后台解析提示");
+}
+
+#[test]
+fn settings_save_updates_engine_and_reports_restart() {
+    let mut h = Harness::new("settings");
+    h.click(114.0, 411.0);
+    assert_eq!(h.app.page, Page::Settings);
+
+    // 限速保存后立即生效，不提示重启。
+    h.app.settings_form.download_limit_kib = "2048".to_string();
+    h.app.settings_form.upload_limit_kib = "512".to_string();
+    h.idle();
+    h.click(1112.0, 49.0);
+    let saved = h.app.engine.settings();
+    assert_eq!(saved.download_limit_kib, 2048);
+    assert_eq!(saved.upload_limit_kib, 512);
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("设置已保存并生效")),
+        "保存限速后应提示已生效"
+    );
+    let on_disk = Settings::load(&h.app.engine.data_dir().to_path_buf());
+    assert_eq!(on_disk.download_limit_kib, 2048);
+    assert_eq!(on_disk.upload_limit_kib, 512);
+
+    // 非法限速：提示错误且不覆盖已保存配置。
+    h.app.settings_form.download_limit_kib = "abc".to_string();
+    h.idle();
+    h.click(1112.0, 49.0);
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("下载限速需填写")),
+        "非法限速应给出错误提示"
+    );
+    assert_eq!(h.app.engine.settings().download_limit_kib, 2048);
+
+    // 修改端口：保存成功，但需要重启后生效。
+    h.app.settings_form.download_limit_kib = "2048".to_string();
+    h.app.settings_form.listen_port = "6881".to_string();
+    h.idle();
+    h.click(1112.0, 49.0);
+    assert_eq!(h.app.engine.settings().listen_port, 6881);
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("重启 BT Wind 后生效")),
+        "修改端口后应提示重启生效"
+    );
+}
+
+#[test]
+fn dropped_torrent_adds_task_and_invalid_drop_is_rejected() {
+    let mut h = Harness::new("drop");
+
+    // 非种子文件：只提示，不添加任务。
+    h.drop_file(Path::new("D:/not-a-torrent.txt"));
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("仅支持拖入 .torrent")),
+        "拖入非种子文件应给出提示"
+    );
+    assert!(h.app.tasks.is_empty());
+
+    // 拖入合法种子：直接加入引擎并开始任务。
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let torrent = torrent_dir.join("ui-drop-test.torrent");
+    write_test_torrent(&torrent);
+    h.drop_file(&torrent);
+
+    h.wait_for(Duration::from_secs(8), "拖入的种子应出现在任务列表", |app| {
+        app.tasks.len() == 1 && app.pending_labels.is_empty()
+    });
+    let task = &h.app.tasks[0];
+    assert_eq!(task.name, "ui-drop-test.bin");
+    assert!(task.has_metadata, "本地种子应立即带元数据");
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("已添加任务")),
+        "任务添加成功后应弹出 toast"
+    );
+}
+
+#[test]
+fn add_dialog_validates_magnet_and_accepts_dropped_torrent() {
+    let mut h = Harness::new("add-dialog");
+
+    // Ctrl+N 打开弹窗，磁力输入框自动获得焦点。
+    h.shortcut(Key::N, Modifiers::COMMAND);
+    assert!(h.app.add_dialog.is_some());
+    h.type_text("https://example.com/not-a-magnet");
+
+    // 点击“开始下载”：校验失败，错误显示在弹窗内而不是 toast。
+    h.click(870.0, 620.0);
+    let dialog = h.app.add_dialog.as_ref().expect("校验失败时弹窗应保持打开");
+    assert_eq!(dialog.magnet_text, "https://example.com/not-a-magnet");
+    assert!(
+        dialog
+            .error
+            .as_deref()
+            .is_some_and(|e| e.contains("请输入以 magnet: 开头")),
+        "磁力链接格式错误应显示在弹窗内"
+    );
+    assert!(h.app.pending_labels.is_empty());
+    assert!(h.app.toast.is_none());
+
+    // 弹窗打开时拖入 .torrent：应切到“种子文件”标签并载入文件。
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let torrent = torrent_dir.join("ui-drop-test.torrent");
+    write_test_torrent(&torrent);
+    h.drop_file(&torrent);
+    let dialog = h.app.add_dialog.as_ref().unwrap();
+    assert_eq!(dialog.tab, AddTab::Torrent);
+    assert_eq!(dialog.torrent_name.as_deref(), Some("ui-drop-test.torrent"));
+    assert!(dialog.torrent_bytes.is_some());
+    assert!(dialog.error.is_none(), "切换文件后应清除旧错误");
+
+    // 点击“开始下载”确认添加（Torrent 标签弹窗更矮，按钮中心 y≈603）。
+    h.click(870.0, 603.0);
+    assert!(h.app.add_dialog.is_none(), "确认后弹窗应关闭");
+    h.wait_for(Duration::from_secs(8), "弹窗确认的种子应加入任务列表", |app| {
+        app.tasks.len() == 1 && app.pending_labels.is_empty()
+    });
+    assert_eq!(h.app.tasks[0].name, "ui-drop-test.bin");
+}
+
+#[test]
+fn details_panel_pause_resume_and_delete_flow() {
+    let mut h = Harness::new("details-delete");
+
+    // 先拖入一个本地种子，等待真实任务出现。
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let torrent = torrent_dir.join("ui-drop-test.torrent");
+    write_test_torrent(&torrent);
+    h.drop_file(&torrent);
+    h.wait_for(Duration::from_secs(8), "种子任务应就绪", |app| {
+        app.tasks.len() == 1 && app.pending_labels.is_empty()
+    });
+    let hash = h.app.tasks[0].info_hash.clone();
+    h.wait_for(Duration::from_secs(8), "任务应进入活动状态", |app| {
+        app.tasks[0].status.is_active()
+    });
+
+    // 点击任务卡片打开详情面板。
+    h.click(650.0, 350.0);
+    assert_eq!(h.app.selected_hash.as_deref(), Some(hash.as_str()));
+    assert!(h.app.delete_dialog.is_none());
+
+    // 详情底部主按钮：暂停下载。
+    h.click(1053.0, 785.0);
+    h.wait_for(Duration::from_secs(6), "任务应变为已暂停", |app| {
+        app.tasks[0].status.is_paused()
+    });
+
+    // 同一按钮变为“继续下载”。
+    h.click(1053.0, 785.0);
+    h.wait_for(Duration::from_secs(6), "任务应恢复活动状态", |app| {
+        app.tasks[0].status.is_active()
+    });
+
+    // 详情底部“删除任务”打开确认弹窗。
+    h.click(1211.0, 785.0);
+    assert!(h.app.delete_dialog.is_some(), "点击删除任务应弹出确认框");
+    assert!(
+        !h.app.delete_dialog.as_ref().unwrap().delete_files,
+        "默认只删除任务记录"
+    );
+
+    // Esc 取消：弹窗关闭，任务保留。
+    h.press_key(Key::Escape);
+    assert!(h.app.delete_dialog.is_none());
+    assert_eq!(h.app.tasks.len(), 1);
+
+    // 重新打开并开启“同时删除已下载的文件”，点击“永久删除”。
+    h.click(1211.0, 785.0);
+    assert!(h.app.delete_dialog.is_some());
+    h.idle_frames(2);
+    h.click(600.0, 426.0);
+    assert!(
+        h.app.delete_dialog.as_ref().unwrap().delete_files,
+        "点击开关文字应切换为删除文件"
+    );
+    h.idle_frames(2);
+    h.click(768.0, 522.0);
+    assert!(h.app.delete_dialog.is_none(), "确认后删除弹窗应关闭");
+    h.wait_for(Duration::from_secs(8), "任务应被删除", |app| {
+        app.tasks.is_empty() && app.selected_hash.is_none()
+    });
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("任务已删除")),
+        "删除成功后应弹出提示"
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn preview_scenarios_render_at_default_and_minimum_sizes() {
+    let mut h = Harness::new("preview-smoke");
+    let scenarios = [
+        "settings",
+        "settings_changed",
+        "add_magnet",
+        "add_magnet_error",
+        "add_torrent",
+        "tasks",
+        "tasks_pending",
+        "delete",
+        "search_empty",
+        "drop_overlay",
+        "magnet_empty",
+    ];
+    for scenario in scenarios {
+        // 重置界面状态，避免上一个场景残留。
+        h.app.preview_static = true;
+        h.app.preview_drop_overlay = false;
+        h.app.page = Page::All;
+        h.app.search.clear();
+        h.app.selected_hash = None;
+        h.app.add_dialog = None;
+        h.app.delete_dialog = None;
+        h.app.toast = None;
+        h.app.pending_labels.clear();
+        h.app.tasks.clear();
+        h.app.apply_preview(scenario);
+
+        h.screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN_W, SCREEN_H));
+        h.idle_frames(3);
+
+        // 最小窗口尺寸下也必须能够完整渲染，不出现 panic。
+        h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1060.0, 680.0));
+        h.idle_frames(3);
+    }
+
+    // 最小尺寸切换到设置页与空态也需稳定。
+    h.app.preview_static = true;
+    h.app.page = Page::Settings;
+    h.app.selected_hash = None;
+    h.app.add_dialog = None;
+    h.app.delete_dialog = None;
+    h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1060.0, 680.0));
+    h.idle_frames(3);
+}
