@@ -46,6 +46,16 @@ BT Wind 只做一件事：**把种子下下来**。没有广告、没有账号�
 
 更多截图（任务添加中横幅、搜索空态）见 [`docs/screenshots`](docs/screenshots)。
 
+### 应用图标
+
+![BT Wind 应用图标](docs/icon-sizes.png)
+
+图标以 `assets/icon_master.png`（1024 × 1024，透明底）为母版：蓝色圆角徽章上，白色风纹收束为向下箭头，寓意「风」与「下载」。`scripts/gen_icon.py` 会从母版生成 `icon.png`（512）、`icon.ico`（16–256 多尺寸）和窗口图标 `icon_128.rgba`；Windows 构建会通过 `build.rs` 把 `icon.ico` 与版本信息嵌入可执行文件，资源管理器、桌面快捷方式和任务栏都会显示该图标。
+
+```powershell
+python scripts/gen_icon.py   # 需要 Pillow
+```
+
 ## 运行
 
 直接运行构建好的可执行文件：
@@ -123,6 +133,7 @@ cargo test              # 运行全部测试
 ## 项目结构
 
 ```text
+build.rs               构建脚本：把 assets/icon.ico 与版本信息嵌入 Windows 可执行文件
 src/
 ├── main.rs            入口：加载设置、启动引擎、创建 eframe/egui 原生窗口
 ├── lib.rs             库入口，导出引擎与设置类型
@@ -141,8 +152,8 @@ src/
     ├── icons.rs       矢量图标绘制
     ├── preview.rs     仅调试构建：预览场景注入（截图走查用，release 不编译）
     └── tests.rs       无头 egui 交互测试
-assets/                应用图标（png / ico / 窗口图标 RGBA）
-scripts/gen_icon.py    图标生成脚本
+assets/                应用图标（icon_master.png 母版、icon.png、icon.ico、窗口图标 RGBA）
+scripts/gen_icon.py    从图标母版生成 icon.png / icon.ico / icon_128.rgba
 docs/screenshots/      README 与交付截图
 ```
 
