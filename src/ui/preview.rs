@@ -3,7 +3,7 @@
 //! 通过环境变量 `BT_WIND_PREVIEW=<场景名>` 启动，直接把界面置入指定状态，
 //! 便于在真实窗口中截图走查弹窗、设置页、任务列表与详情面板。
 
-use std::fs;
+use std::{fs, sync::Arc};
 
 use bt_wind::{TaskStatus, TaskView, engine::FileView};
 
@@ -40,7 +40,7 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
         peers_seen: 0,
         eta_secs: None,
         content_path: download_dir.join(name),
-        files: Vec::new(),
+        files: Arc::new(Vec::new()),
         trackers: Vec::new(),
         error: None,
         finished: false,
@@ -77,7 +77,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     iso.peers_live = 36;
     iso.peers_seen = 148;
     iso.eta_secs = Some(342);
-    iso.files = vec![file(&iso.name, iso.total_bytes, iso.progress_bytes)];
+    iso.files = Arc::new(vec![file(&iso.name, iso.total_bytes, iso.progress_bytes)]);
     iso.trackers = sample_trackers();
 
     // 6. 多文件下载中（详情面板默认选中它）
@@ -97,7 +97,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     suite.peers_live = 18;
     suite.peers_seen = 96;
     suite.eta_secs = Some(233);
-    suite.files = vec![
+    suite.files = Arc::new(vec![
         file("RustRover-2026.3/bin/rustrover64.exe", 920_000_000, 920_000_000),
         file("RustRover-2026.3/bin/rustrover.aab", 860_000_000, 812_000_000),
         file("RustRover-2026.3/plugins/java-tools.jar", 240_000_000, 201_600_000),
@@ -112,7 +112,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
             progress_bytes: 0,
             padding: true,
         },
-    ];
+    ]);
     suite.trackers = {
         let mut list = sample_trackers();
         list.extend([
@@ -150,11 +150,11 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     checking.progress = 0.352;
     checking.peers_live = 9;
     checking.peers_seen = 40;
-    checking.files = vec![
+    checking.files = Arc::new(vec![
         file("Blender-5.1-Demo/scenes/forest.blend", 820_000_000, 820_000_000),
         file("Blender-5.1-Demo/textures/pack.zip", 415_000_000, 0),
         file("Blender-5.1-Demo/readme.txt", 100_443_456, 0),
-    ];
+    ]);
 
     // 3. 已暂停
     let mut paused = base_task(
@@ -170,7 +170,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     paused.uploaded_bytes = 128_000_000;
     paused.peers_live = 0;
     paused.peers_seen = 54;
-    paused.files = vec![file(&paused.name, paused.total_bytes, paused.progress_bytes)];
+    paused.files = Arc::new(vec![file(&paused.name, paused.total_bytes, paused.progress_bytes)]);
     paused.trackers = sample_trackers().into_iter().take(3).collect();
 
     // 2. 已完成（做种中）
@@ -190,14 +190,14 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     completed.uploaded_bytes = 12_300_000_000;
     completed.peers_live = 4;
     completed.peers_seen = 120;
-    completed.files = vec![
+    completed.files = Arc::new(vec![
         file("Criterion-4K/01-七武士-1954.mkv", 12_400_000_000, 12_400_000_000),
         file("Criterion-4K/02-雨中曲-1952.mkv", 9_800_000_000, 9_800_000_000),
         file("Criterion-4K/03-十二怒汉-1957.mkv", 8_200_000_000, 8_200_000_000),
         file("Criterion-4K/04-东京物语-1953.mkv", 7_900_000_000, 7_900_000_000),
         file("Criterion-4K/05-八部半-1963.mkv", 7_300_000_000, 7_300_000_000),
         file("Criterion-4K/cover.jpg", 100_000_000, 100_000_000),
-    ];
+    ]);
     completed.trackers = sample_trackers().into_iter().take(2).collect();
 
     // 1. 出错

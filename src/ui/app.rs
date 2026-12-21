@@ -94,7 +94,7 @@ impl BtWindApp {
         theme::install(ctx);
         let settings = engine.settings();
         let active_listen_port = engine.listening_port();
-        let tasks = engine.snapshot();
+        let tasks = engine.cached_snapshot();
         Self {
             boot_listen_port: settings.listen_port,
             boot_dht_enabled: settings.dht_enabled,
@@ -192,7 +192,10 @@ impl BtWindApp {
 
     fn refresh_tasks(&mut self, force: bool) {
         if force || self.force_refresh || self.last_refresh.elapsed() >= Duration::from_millis(300) {
-            self.tasks = self.engine.snapshot();
+            if force || self.force_refresh {
+                self.engine.request_snapshot_refresh();
+            }
+            self.tasks = self.engine.cached_snapshot();
             self.last_refresh = Instant::now();
             self.force_refresh = false;
             if let Some(hash) = self.selected_hash.as_deref() {

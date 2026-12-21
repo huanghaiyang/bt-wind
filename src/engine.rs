@@ -13,7 +13,11 @@ use std::{
     fs,
     net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::{Arc, RwLock},
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
     time::Duration,
 };
 
@@ -92,7 +96,8 @@ pub struct TaskView {
     pub eta_secs: Option<u64>,
     /// 该任务的内容根目录：单文件任务为保存目录，多文件任务为“保存目录/种子名”。
     pub content_path: PathBuf,
-    pub files: Vec<FileView>,
+    /// 文件列表使用 Arc 共享，界面每帧筛选/克隆任务时不会深拷贝大文件列表。
+    pub files: Arc<Vec<FileView>>,
     pub trackers: Vec<String>,
     pub error: Option<String>,
     pub finished: bool,
@@ -162,6 +167,10 @@ pub struct Engine {
     events_tx: UnboundedSender<EngineEvent>,
     events_rx: UnboundedReceiver<EngineEvent>,
     data_dir: PathBuf,
+    /// 后台线程维护的任务快照缓存，UI 线程只读缓存，避免被 librqbit 的会话锁阻塞。
+    snapshot_cache: Arc<RwLock<Vec<TaskView>>>,
+    snapshot_stop: Arc<AtomicBool>,
+    snapshot_thread: Option<thread::Thread>,
 }
 
 impl Engine {
@@ -187,6 +196,14 @@ impl Engine {
             let _ = events_tx.send(EngineEvent::Notice { message });
         }
 
+        let snapshot_cache = Arc::new(RwLock::new(snapshot_from_session(&session)));
+        let snapshot_stop = Arc::new(AtomicBool::new(false));
+        let snapshot_thread = spawn_snapshot_thread(
+            session.clone(),
+            snapshot_cache.clone(),
+            snapshot_stop.clone(),
+        );
+
         let engine = Self {
             runtime: Some(runtime),
             session,
@@ -194,6 +211,9 @@ impl Engine {
             events_tx,
             events_rx,
             data_dir,
+            snapshot_cache,
+            snapshot_stop,
+            snapshot_thread,
         };
         engine.spawn_restored_watchers();
         Ok(engine)
@@ -245,14 +265,25 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> Vec<TaskView> {
-        let mut handles: Vec<(usize, ManagedTorrentHandle)> = self.session.with_torrents(|iter| {
-            iter.map(|(id, handle)| (id, handle.clone())).collect()
-        });
-        handles.sort_by_key(|(id, _)| *id);
-        handles
-            .into_iter()
-            .map(|(_, handle)| task_view(&handle))
-            .collect()
+        snapshot_from_session(&self.session)
+    }
+
+    /// 读取后台线程维护的任务快照，UI 线程调用不会阻塞在 librqbit 会话锁上。
+    pub fn cached_snapshot(&self) -> Vec<TaskView> {
+        if self.snapshot_thread.is_none() {
+            return self.snapshot();
+        }
+        self.snapshot_cache
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// 唤醒后台快照线程立即刷新任务列表。
+    pub fn request_snapshot_refresh(&self) {
+        if let Some(thread) = &self.snapshot_thread {
+            thread.unpark();
+        }
     }
 
     /// 校验、保存并热应用设置。
@@ -396,12 +427,53 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        self.snapshot_stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.snapshot_thread.take() {
+            thread.unpark();
+        }
         // 通知引擎任务退出，并在后台回收运行时，避免关闭窗口时卡住界面线程。
         self.session.cancellation_token().cancel();
         if let Some(runtime) = self.runtime.take() {
             runtime.shutdown_background();
         }
     }
+}
+
+/// 启动任务快照线程：librqbit 在添加种子（尤其是文件数很多或磁盘较慢时）会持有会话写锁
+/// 做文件初始化，直接把 `snapshot()` 放在 UI 线程会导致窗口「未响应」。这里把读取会话的
+/// 工作移到独立线程，UI 只读取缓存。
+fn spawn_snapshot_thread(
+    session: Arc<Session>,
+    cache: Arc<RwLock<Vec<TaskView>>>,
+    stop: Arc<AtomicBool>,
+) -> Option<thread::Thread> {
+    thread::Builder::new()
+        .name("bt-wind-snapshot".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let snapshot = snapshot_from_session(&session);
+                if let Ok(mut guard) = cache.write() {
+                    *guard = snapshot;
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                thread::park_timeout(Duration::from_millis(200));
+            }
+        })
+        .ok()
+        .map(|handle| handle.thread().clone())
+}
+
+fn snapshot_from_session(session: &Session) -> Vec<TaskView> {
+    let mut handles: Vec<(usize, ManagedTorrentHandle)> = session.with_torrents(|iter| {
+        iter.map(|(id, handle)| (id, handle.clone())).collect()
+    });
+    handles.sort_by_key(|(id, _)| *id);
+    handles
+        .into_iter()
+        .map(|(_, handle)| task_view(&handle))
+        .collect()
 }
 
 async fn open_session(
@@ -929,7 +1001,7 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
         peers_seen,
         eta_secs,
         content_path,
-        files,
+        files: Arc::new(files),
         trackers,
         error: stats.error,
         finished,
