@@ -9,7 +9,7 @@ use bt_wind::{
 };
 
 use super::{
-    app::{BtWindApp, Page},
+    app::{BtWindApp, Page, ToastKind},
     icons::{self, Icon},
     theme,
     widgets::{self, ButtonKind, IconButtonStyle},
@@ -110,8 +110,8 @@ impl BtWindApp {
         );
         let mut y = header_rect.bottom() + 14.0;
 
-        // 快捷添加栏
-        let quick_rect = Rect::from_min_size(pos2(content.left(), y), vec2(width, 70.0));
+        // 快捷添加栏（输入行 + 保存位置行）
+        let quick_rect = Rect::from_min_size(pos2(content.left(), y), vec2(width, 102.0));
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("quick_add_scope")
@@ -163,8 +163,13 @@ impl BtWindApp {
         painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
 
         let inner = rect.shrink2(vec2(14.0, 13.0));
+        let row_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 44.0));
         let mut submit = false;
         let mut open_file = false;
+        let save_hint = format!(
+            "选择 .torrent 文件并保存到：{}",
+            self.effective_download_dir().display()
+        );
         // 打开详情面板或窗口较窄时，隐藏“打开种子”按钮，把空间留给输入框。
         // 仍可通过新建下载弹窗、空态按钮或拖放添加种子文件。
         let show_open_button = rect.width() >= 470.0;
@@ -172,7 +177,7 @@ impl BtWindApp {
         ui.scope_builder(
             UiBuilder::new()
                 .id_salt("quick_add_row")
-                .max_rect(inner)
+                .max_rect(row_rect)
                 .layout(Layout::left_to_right(Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
@@ -246,7 +251,7 @@ impl BtWindApp {
                         40.0,
                         106.0,
                     )
-                    .on_hover_text("选择 .torrent 文件并保存到默认下载目录")
+                    .on_hover_text(save_hint)
                     .clicked()
                 {
                     open_file = true;
@@ -254,11 +259,173 @@ impl BtWindApp {
             },
         );
 
+        let location_rect = Rect::from_min_size(
+            pos2(inner.left(), row_rect.bottom() + 6.0),
+            vec2(inner.width(), 26.0),
+        );
+        self.show_quick_location_row(ui, location_rect);
+
         if submit {
             self.submit_quick_add();
         }
         if open_file {
             self.pick_and_add_torrent();
+        }
+    }
+
+    /// 快捷添加栏第二行：展示并选择本次新建任务的保存位置，默认跟随设置中的下载目录。
+    fn show_quick_location_row(&mut self, ui: &mut Ui, rect: Rect) {
+        let effective = self.effective_download_dir();
+        let is_custom = self.quick_target_dir.is_some();
+        let right = rect.right();
+        let locate_w = 94.0;
+        let reset_w = 78.0;
+        let gap = 8.0;
+
+        let locate_rect = Rect::from_min_size(pos2(right - locate_w, rect.top()), vec2(locate_w, rect.height()));
+        let reset_rect = is_custom.then(|| {
+            Rect::from_min_size(
+                pos2(locate_rect.left() - gap - reset_w, rect.top()),
+                vec2(reset_w, rect.height()),
+            )
+        });
+        let controls_left = reset_rect.map(|r| r.left()).unwrap_or(locate_rect.left());
+        let pill_rect = Rect::from_min_max(rect.min, pos2(controls_left - 12.0, rect.max.y));
+
+        let pill_id = ui.scope_id().with("quick_target_pill");
+        let pill_resp = ui
+            .interact(pill_rect, pill_id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "{}：{}\n点击更改保存位置",
+                if is_custom {
+                    "当前保存位置"
+                } else {
+                    "默认保存位置（跟随设置中的下载目录）"
+                },
+                effective.display()
+            ));
+        let pill_clicked = pill_resp.clicked();
+        let pill_hovered = pill_resp.hovered();
+
+        {
+            let painter = ui.painter();
+            painter.rect_filled(
+                pill_rect,
+                8,
+                if pill_hovered {
+                    theme::PRIMARY_SOFT
+                } else {
+                    theme::SURFACE_ALT
+                },
+            );
+            painter.rect_stroke(
+                pill_rect,
+                8,
+                Stroke::new(
+                    1.0,
+                    if pill_hovered {
+                        theme::BORDER_STRONG
+                    } else {
+                        theme::BORDER
+                    },
+                ),
+                StrokeKind::Inside,
+            );
+
+            let icon_rect = Rect::from_center_size(
+                pos2(pill_rect.left() + 17.0, pill_rect.center().y),
+                vec2(14.0, 14.0),
+            );
+            icons::paint(painter, icon_rect, Icon::Folder, theme::TEXT_SUB, 1.6);
+
+            let mut x = pill_rect.left() + 29.0;
+            painter.text(
+                pos2(x, pill_rect.center().y),
+                Align2::LEFT_CENTER,
+                "保存到",
+                theme::font(12.0),
+                theme::TEXT_MUTED,
+            );
+            x += widgets::measure_text(painter, "保存到", theme::font(12.0)) + 8.0;
+
+            let badge_label = if is_custom { "自定义" } else { "默认" };
+            let badge_font = theme::bold_font(10.5);
+            let badge_w = widgets::measure_text(painter, badge_label, badge_font.clone()) + 12.0;
+            let badge_rect = Rect::from_min_size(pos2(x, pill_rect.center().y - 9.0), vec2(badge_w, 18.0));
+            let (badge_bg, badge_fg) = if is_custom {
+                (theme::AMBER_SOFT, theme::AMBER_TEXT)
+            } else {
+                (theme::PRIMARY_SOFT, theme::PRIMARY_TEXT)
+            };
+            painter.rect_filled(badge_rect, 5, badge_bg);
+            painter.text(
+                badge_rect.center(),
+                Align2::CENTER_CENTER,
+                badge_label,
+                badge_font,
+                badge_fg,
+            );
+            x = badge_rect.right() + 8.0;
+
+            let path_font = theme::font(12.5);
+            let max_path_w = (pill_rect.right() - 10.0 - x).max(0.0);
+            let path_text = widgets::elide(
+                painter,
+                &effective.to_string_lossy(),
+                path_font.clone(),
+                max_path_w,
+            );
+            painter.text(
+                pos2(x, pill_rect.center().y),
+                Align2::LEFT_CENTER,
+                path_text,
+                path_font,
+                theme::TEXT,
+            );
+        }
+
+        let mut pick_clicked = pill_clicked;
+        if widgets::button_at(
+            ui,
+            locate_rect,
+            ui.scope_id().with("quick_target_browse"),
+            "更改位置",
+            Some(Icon::Folder),
+            ButtonKind::Secondary,
+            true,
+        )
+        .clicked()
+        {
+            pick_clicked = true;
+        }
+
+        let mut reset_clicked = false;
+        if let Some(reset_rect) = reset_rect {
+            if widgets::button_at(
+                ui,
+                reset_rect,
+                ui.scope_id().with("quick_target_reset"),
+                "恢复默认",
+                None,
+                ButtonKind::Secondary,
+                true,
+            )
+            .on_hover_text("恢复为设置中的默认下载目录")
+            .clicked()
+            {
+                reset_clicked = true;
+            }
+        }
+
+        if reset_clicked {
+            self.quick_target_dir = None;
+            self.toast(
+                format!("已恢复默认保存位置：{}", self.engine.download_dir().display()),
+                ToastKind::Info,
+            );
+        } else if pick_clicked {
+            self.pick_quick_target_dir();
         }
     }
 

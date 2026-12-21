@@ -26,6 +26,8 @@ pub struct AddDialog {
     pub torrent_path: Option<PathBuf>,
     pub torrent_bytes: Option<Vec<u8>>,
     pub target_dir: String,
+    /// 设置页中保存的默认下载目录，用于「恢复默认」与提示。
+    pub default_dir: PathBuf,
     pub start_now: bool,
     pub error: Option<String>,
     pub focus_magnet: bool,
@@ -40,6 +42,7 @@ impl AddDialog {
             torrent_path: None,
             torrent_bytes: None,
             target_dir: default_dir.to_string_lossy().to_string(),
+            default_dir: default_dir.to_path_buf(),
             start_now: true,
             error: None,
             focus_magnet: true,
@@ -255,7 +258,8 @@ impl BtWindApp {
                                 w,
                                 294.0,
                                 &mut dialog.target_dir,
-                                "默认下载目录（可留空）",
+                                "留空则使用设置中的下载目录",
+                                &dialog.default_dir,
                                 dialog.tab,
                             );
                             paint_start_toggle_row(ui, &painter, origin, rect.right(), 370.0, &mut dialog.start_now);
@@ -401,7 +405,8 @@ impl BtWindApp {
                                 w,
                                 260.0,
                                 &mut dialog.target_dir,
-                                "默认下载目录（可留空）",
+                                "留空则使用设置中的下载目录",
+                                &dialog.default_dir,
                                 dialog.tab,
                             );
                             paint_start_toggle_row(ui, &painter, origin, rect.right(), 336.0, &mut dialog.start_now);
@@ -760,15 +765,45 @@ fn paint_save_dir_row(
     label_top: f32,
     target_dir: &mut String,
     hint: &str,
+    default_dir: &Path,
     _tab: AddTab,
 ) {
     painter.text(
         origin + vec2(0.0, label_top + 7.0),
         Align2::LEFT_CENTER,
-        "保存到",
+        "保存位置",
         theme::font(12.5),
         theme::TEXT_SUB,
     );
+
+    let trimmed = target_dir.trim();
+    let is_default = trimmed.is_empty() || Path::new(trimmed) == default_dir;
+    if !is_default {
+        let link_rect = Rect::from_min_size(origin + vec2(w - 64.0, label_top - 1.0), vec2(64.0, 16.0));
+        let link = ui
+            .interact(link_rect, ui.scope_id().with("add_target_reset"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(format!(
+                "恢复为设置中的默认下载目录：{}",
+                default_dir.display()
+            ));
+        let link_color = if link.hovered() {
+            theme::PRIMARY
+        } else {
+            theme::PRIMARY_TEXT
+        };
+        painter.text(
+            origin + vec2(w, label_top + 7.0),
+            Align2::RIGHT_CENTER,
+            "恢复默认",
+            theme::font(11.5),
+            link_color,
+        );
+        if link.clicked() {
+            *target_dir = default_dir.to_string_lossy().to_string();
+        }
+    }
+
     let field_y = label_top + 14.0;
     let field_rect = Rect::from_min_size(origin + vec2(0.0, field_y), vec2(w - 106.0, 40.0));
     let field_id = ui.scope_id().with("add_target_dir");
@@ -791,11 +826,8 @@ fn paint_save_dir_row(
         let mut picker = rfd::FileDialog::new().set_title("选择保存位置");
         if current.is_dir() {
             picker = picker.set_directory(current);
-        } else {
-            let fallback = bt_wind::settings::default_download_dir();
-            if fallback.is_dir() {
-                picker = picker.set_directory(fallback);
-            }
+        } else if default_dir.is_dir() {
+            picker = picker.set_directory(default_dir);
         }
         if let Some(folder) = picker.pick_folder() {
             *target_dir = folder.to_string_lossy().to_string();

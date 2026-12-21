@@ -231,6 +231,7 @@ fn preview_torrent_bytes() -> Vec<u8> {
 impl BtWindApp {
     pub(crate) fn apply_preview(&mut self, scenario: &str) {
         self.preview_static = true;
+        self.quick_target_dir = None;
         let download_dir = self.engine.download_dir();
         let scenario = scenario.trim().to_ascii_lowercase();
         match scenario.as_str() {
@@ -262,6 +263,13 @@ impl BtWindApp {
                         Some("请输入以 magnet: 开头的磁力链接，或 40 位 BTv1 特征码".to_string());
                 }
             }
+            "add_magnet_custom" => {
+                self.quick_target_dir = Some(download_dir.join("电影与剧集"));
+                self.open_add_dialog(None);
+                if let Some(dialog) = self.add_dialog.as_mut() {
+                    dialog.magnet_text = "magnet:?xt=urn:btih:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2&dn=RustRover%202026.3%20%E5%AE%8C%E6%95%B4%E5%BC%80%E5%8F%91%E5%B7%A5%E5%85%B7%E5%8C%85".to_string();
+                }
+            }
             "add_torrent" => {
                 let path = self.engine.data_dir().join("preview-demo.torrent");
                 let _ = fs::write(&path, preview_torrent_bytes());
@@ -271,6 +279,11 @@ impl BtWindApp {
                 let tasks = fake_tasks(&download_dir);
                 self.selected_hash = Some(tasks[1].info_hash.clone());
                 self.tasks = tasks;
+            }
+            "quick_custom" => {
+                let tasks = fake_tasks(&download_dir);
+                self.tasks = tasks;
+                self.quick_target_dir = Some(download_dir.join("电影与剧集"));
             }
             "tasks_pending" => {
                 self.tasks = fake_tasks(&download_dir);

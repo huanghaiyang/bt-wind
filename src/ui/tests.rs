@@ -453,7 +453,7 @@ fn details_panel_pause_resume_and_delete_flow() {
     });
 
     // 点击任务卡片打开详情面板。
-    h.click(650.0, 350.0);
+    h.click(650.0, 382.0);
     assert_eq!(h.app.selected_hash.as_deref(), Some(hash.as_str()));
     assert!(h.app.delete_dialog.is_none());
 
@@ -495,7 +495,12 @@ fn details_panel_pause_resume_and_delete_flow() {
     h.click(768.0, 522.0);
     assert!(h.app.delete_dialog.is_none(), "确认后删除弹窗应关闭");
     h.wait_for(Duration::from_secs(8), "任务应被删除", |app| {
-        app.tasks.is_empty() && app.selected_hash.is_none()
+        app.tasks.is_empty()
+            && app.selected_hash.is_none()
+            && app
+                .toast
+                .as_ref()
+                .is_some_and(|t| t.message.contains("任务已删除"))
     });
     assert!(
         h.app
@@ -507,6 +512,68 @@ fn details_panel_pause_resume_and_delete_flow() {
 }
 
 #[test]
+fn new_task_location_defaults_to_settings_and_can_override_and_reset() {
+    let mut h = Harness::new("quick-location");
+    let settings_dir = h.app.engine.download_dir();
+    assert_eq!(h.app.effective_download_dir(), settings_dir);
+    assert!(h.app.quick_target_dir.is_none());
+
+    // 新建下载弹窗默认使用设置中的下载目录。
+    h.shortcut(Key::N, Modifiers::COMMAND);
+    let dialog = h.app.add_dialog.as_ref().expect("Ctrl+N 应打开新建下载弹窗");
+    assert_eq!(dialog.target_dir, settings_dir.to_string_lossy());
+    assert_eq!(dialog.default_dir, settings_dir);
+    h.press_key(Key::Escape);
+
+    // 通过快捷栏选择自定义保存位置（目录选择器是原生弹窗，这里直接注入选择结果）。
+    let custom = h.app.engine.data_dir().join("custom-save");
+    fs::create_dir_all(&custom).unwrap();
+    h.app.quick_target_dir = Some(custom.clone());
+    h.idle_frames(2);
+    assert_eq!(h.app.effective_download_dir(), custom);
+
+    // 新建下载弹窗沿用当前保存位置，并可通过「恢复默认」回到设置中的地址。
+    h.shortcut(Key::N, Modifiers::COMMAND);
+    {
+        let dialog = h.app.add_dialog.as_ref().unwrap();
+        assert_eq!(dialog.target_dir, custom.to_string_lossy());
+        assert_eq!(dialog.default_dir, settings_dir);
+    }
+    h.idle_frames(2);
+    h.click(904.0, 481.0);
+    assert_eq!(
+        h.app.add_dialog.as_ref().unwrap().target_dir,
+        settings_dir.to_string_lossy(),
+        "弹窗内点击恢复默认应回到设置中的下载目录"
+    );
+    h.press_key(Key::Escape);
+    assert!(h.app.add_dialog.is_none());
+
+    // 拖入种子时保存到当前选择的目录。
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let torrent = torrent_dir.join("ui-drop-test.torrent");
+    write_test_torrent(&torrent);
+    h.drop_file(&torrent);
+    h.wait_for(Duration::from_secs(8), "自定义位置的种子应加入任务列表", |app| {
+        app.tasks.len() == 1 && app.pending_labels.is_empty()
+    });
+    assert_eq!(h.app.tasks[0].content_path, custom, "单文件任务应保存到自定义目录");
+
+    // 点击快捷栏「恢复默认」：恢复跟随设置中的下载目录。
+    h.click(1097.0, 170.0);
+    assert!(h.app.quick_target_dir.is_none());
+    assert_eq!(h.app.effective_download_dir(), settings_dir);
+
+    // 设置里修改默认下载目录后，默认保存位置自动跟随。
+    let new_default = h.app.engine.data_dir().join("new-default-downloads");
+    let mut next = h.app.engine.settings();
+    next.download_dir = new_default.clone();
+    h.app.engine.apply_settings(next).unwrap();
+    assert_eq!(h.app.effective_download_dir(), new_default);
+}
+
+#[test]
 #[cfg(debug_assertions)]
 fn preview_scenarios_render_at_default_and_minimum_sizes() {
     let mut h = Harness::new("preview-smoke");
@@ -515,8 +582,10 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         "settings_changed",
         "add_magnet",
         "add_magnet_error",
+        "add_magnet_custom",
         "add_torrent",
         "tasks",
+        "quick_custom",
         "tasks_pending",
         "delete",
         "search_empty",
@@ -527,6 +596,7 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         // 重置界面状态，避免上一个场景残留。
         h.app.preview_static = true;
         h.app.preview_drop_overlay = false;
+        h.app.quick_target_dir = None;
         h.app.page = Page::All;
         h.app.search.clear();
         h.app.selected_hash = None;

@@ -64,6 +64,8 @@ pub struct BtWindApp {
     pub(crate) page: Page,
     pub(crate) search: String,
     pub(crate) quick_add: String,
+    /// 快捷新建任务时临时覆盖的保存位置；为 None 时跟随设置中的下载目录。
+    pub(crate) quick_target_dir: Option<PathBuf>,
     pub(crate) selected_hash: Option<String>,
     pub(crate) add_dialog: Option<AddDialog>,
     pub(crate) delete_dialog: Option<DeleteDialog>,
@@ -102,6 +104,7 @@ impl BtWindApp {
             page: Page::All,
             search: String::new(),
             quick_add: String::new(),
+            quick_target_dir: None,
             selected_hash: None,
             add_dialog: None,
             delete_dialog: None,
@@ -248,6 +251,34 @@ impl BtWindApp {
         }
     }
 
+    /// 本次新建任务实际使用的保存位置：未手动选择时跟随设置中的下载目录。
+    pub(crate) fn effective_download_dir(&self) -> PathBuf {
+        self.quick_target_dir
+            .clone()
+            .unwrap_or_else(|| self.engine.download_dir())
+    }
+
+    /// 打开目录选择器，设置快捷新建任务的保存位置；选回默认目录时恢复跟随设置。
+    pub(crate) fn pick_quick_target_dir(&mut self) {
+        let current = self.effective_download_dir();
+        let mut picker = rfd::FileDialog::new().set_title("选择保存位置");
+        if current.is_dir() {
+            picker = picker.set_directory(&current);
+        } else {
+            let fallback = self.engine.download_dir();
+            if fallback.is_dir() {
+                picker = picker.set_directory(fallback);
+            }
+        }
+        if let Some(folder) = picker.pick_folder() {
+            if folder == self.engine.download_dir() {
+                self.quick_target_dir = None;
+            } else {
+                self.quick_target_dir = Some(folder);
+            }
+        }
+    }
+
     pub(crate) fn submit_quick_add(&mut self) {
         let text = self.quick_add.trim().to_string();
         if text.is_empty() {
@@ -271,15 +302,25 @@ impl BtWindApp {
             return;
         }
 
+        let target = self.effective_download_dir();
+        if let Err(err) = bt_wind::Settings::validate_download_dir(&target) {
+            self.toast(format!("保存位置不可用：{err:#}"), ToastKind::Error);
+            return;
+        }
+
         self.quick_add.clear();
         self.pending_labels.push("正在解析磁力链接".to_string());
         self.page = Page::All;
-        let target = self.engine.download_dir();
         self.engine.add_magnet(text, target, false);
         self.force_refresh = true;
     }
 
     pub(crate) fn pick_and_add_torrent(&mut self) {
+        let target = self.effective_download_dir();
+        if let Err(err) = bt_wind::Settings::validate_download_dir(&target) {
+            self.toast(format!("保存位置不可用：{err:#}"), ToastKind::Error);
+            return;
+        }
         let start_dir = self.engine.download_dir();
         let picked = rfd::FileDialog::new()
             .set_title("选择 .torrent 种子文件")
@@ -287,7 +328,6 @@ impl BtWindApp {
             .add_filter("BitTorrent 种子文件", &["torrent"])
             .pick_file();
         if let Some(path) = picked {
-            let target = self.engine.download_dir();
             self.enqueue_torrent_file(&path, target, false);
         }
     }
@@ -304,7 +344,11 @@ impl BtWindApp {
     }
 
     pub(crate) fn open_add_dialog(&mut self, torrent_path: Option<PathBuf>) {
-        let mut dialog = AddDialog::new(&self.engine.download_dir());
+        let default_dir = self.engine.download_dir();
+        let mut dialog = AddDialog::new(&default_dir);
+        if let Some(custom) = self.quick_target_dir.as_ref() {
+            dialog.target_dir = custom.to_string_lossy().to_string();
+        }
         if let Some(path) = torrent_path {
             if let Err(message) = dialog.set_torrent_file(&path) {
                 self.toast(message, ToastKind::Error);
@@ -445,7 +489,11 @@ impl BtWindApp {
                     self.toast(message, ToastKind::Error);
                 }
             } else {
-                let target = self.engine.download_dir();
+                let target = self.effective_download_dir();
+                if let Err(err) = bt_wind::Settings::validate_download_dir(&target) {
+                    self.toast(format!("保存位置不可用：{err:#}"), ToastKind::Error);
+                    return;
+                }
                 self.enqueue_torrent_file(path, target, false);
             }
         } else {
@@ -502,7 +550,7 @@ impl BtWindApp {
                 painter.text(
                     egui::pos2(inset.center().x, inset.center().y + 68.0),
                     egui::Align2::CENTER_CENTER,
-                    "支持一次拖入多个种子文件，将保存到默认下载目录并立即开始",
+                    "支持一次拖入多个种子文件，将保存到当前保存位置并立即开始",
                     theme::font(14.0),
                     Color32::from_rgb(196, 209, 232),
                 );
