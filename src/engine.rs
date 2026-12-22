@@ -33,14 +33,14 @@ use tokio::{
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
 
-/// 启动时等待已恢复任务完成快速校验的最长时间；超时后先返回界面，由后续快照继续刷新。
-const RESTORE_INIT_WAIT: Duration = Duration::from_millis(300);
 /// 已完成 BT 任务的轻量缓存，用于重启时在 librqbit 快速校验完成前直接展示「已完成」。
 const BT_COMPLETED_FILE: &str = "bt_completed.json";
 /// 已完成 BT 任务的归档记录：完成后从 librqbit 会话移除任务以释放文件句柄，
 /// 界面展示、校验、迁移与修复重新下载使用这里的元数据。
 const BT_ARCHIVE_FILE: &str = "bt_archive.json";
 const BT_ARCHIVE_DIR: &str = "bt_archive";
+/// 会话目录中暂存待后台恢复的暂停任务列表。
+const PAUSED_PENDING_FILE: &str = "paused_pending.json";
 
 /// 磁力链接解析元数据、建立任务的最长等待时间。
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -329,6 +329,8 @@ struct ArchiveContext {
     data_dir: PathBuf,
     records: Arc<RwLock<HashMap<String, ArchivedBtTask>>>,
     completed: Arc<RwLock<HashSet<String>>>,
+    /// 归档任务的只读文件视图缓存：大型种子可能有上万个文件，避免每次快照重复分配。
+    file_views: Arc<RwLock<HashMap<String, Arc<Vec<FileView>>>>>,
 }
 
 impl ArchiveContext {
@@ -350,6 +352,30 @@ impl ArchiveContext {
         self.data_dir
             .join(BT_ARCHIVE_DIR)
             .join(format!("{info_hash}.torrent"))
+    }
+
+    fn file_views(&self, record: &ArchivedBtTask) -> Arc<Vec<FileView>> {
+        if let Ok(cache) = self.file_views.read() {
+            if let Some(files) = cache.get(&record.info_hash) {
+                return files.clone();
+            }
+        }
+        let files: Arc<Vec<FileView>> = Arc::new(
+            record
+                .files
+                .iter()
+                .map(|file| FileView {
+                    path: file.path.clone(),
+                    size: file.size,
+                    progress_bytes: file.size,
+                    padding: file.padding,
+                })
+                .collect::<Vec<_>>(),
+        );
+        if let Ok(mut cache) = self.file_views.write() {
+            cache.insert(record.info_hash.clone(), files.clone());
+        }
+        files
     }
 
     fn insert_save(&self, record: ArchivedBtTask) -> Result<()> {
@@ -434,16 +460,24 @@ impl Engine {
         settings.normalize();
         settings.download_dir = Settings::validate_download_dir(&settings.download_dir)?;
 
+        crate::util::startup_profile("engine.new.start");
         let runtime = Builder::new_multi_thread()
             .worker_threads(4)
             .thread_name("bt-wind-engine")
             .enable_all()
             .build()
             .context("创建网络运行时失败")?;
+        crate::util::startup_profile("engine.new.runtime_built");
 
         let engine_dir = session_dir(&data_dir);
+        let bt_completed_cache = load_bt_completed(&data_dir);
+        // 暂停任务不需要在网络引擎启动阶段立即打开磁盘文件；先挂起，窗口创建后在后台恢复，
+        // 避免外置盘或大量文件的任务拖慢启动。
+        let deferred_paused =
+            suspend_paused_session_torrents(&engine_dir, &bt_completed_cache);
         let (session, warning) =
             runtime.block_on(open_session(&settings, &engine_dir))?;
+        crate::util::startup_profile("engine.new.session_open");
 
         let (events_tx, events_rx) = unbounded_channel();
         if let Some(message) = warning {
@@ -451,18 +485,19 @@ impl Engine {
         }
         let settings = Arc::new(RwLock::new(settings));
         let http = HttpManager::load(data_dir.clone(), settings.clone(), events_tx.clone());
-        let bt_completed = Arc::new(RwLock::new(load_bt_completed(&data_dir)));
+        let bt_completed = Arc::new(RwLock::new(bt_completed_cache));
         let archive = ArchiveContext {
             data_dir: data_dir.clone(),
             records: Arc::new(RwLock::new(load_bt_archive(&data_dir))),
             completed: bt_completed,
+            file_views: Arc::new(RwLock::new(HashMap::new())),
         };
         sync_completed_cache_with_archive(&archive);
-        // 给恢复任务的快速校验一个短暂窗口，避免第一次快照把已完成任务显示成暂停/校验中。
-        let _ = runtime.block_on(async {
-            wait_restored_initialization(&session, RESTORE_INIT_WAIT).await;
-            archive_ready_completed_tasks(&session, &settings, &archive).await;
-        });
+        crate::util::startup_profile("engine.new.archive_loaded");
+        // 不再阻塞等待恢复任务的初始化/校验：完成态由缓存提示与后台观察者维护，
+        // 归档任务会在初始化完成后自动移出会话，避免拖慢窗口启动。
+        let _ = runtime.block_on(archive_ready_completed_tasks(&session, &settings, &archive));
+        crate::util::startup_profile("engine.new.archive_ready_done");
         let migrations = Arc::new(RwLock::new(HashMap::new()));
         let bt_verify = Arc::new(RwLock::new(HashMap::new()));
         let snapshot_cache = Arc::new(RwLock::new(snapshot_all(
@@ -472,6 +507,7 @@ impl Engine {
             &archive,
             &bt_verify,
         )));
+        crate::util::startup_profile("engine.new.initial_snapshot_done");
         let snapshot_stop = Arc::new(AtomicBool::new(false));
         let snapshot_thread = spawn_snapshot_thread(
             session.clone(),
@@ -502,10 +538,25 @@ impl Engine {
             let _entered = engine.runtime().enter();
             engine.spawn_restored_watchers();
         }
+        if !deferred_paused.is_empty() {
+            crate::util::startup_profile("engine.new.deferred_paused.scheduled");
+            let session_for_paused = engine.session.clone();
+            let archive_for_paused = engine.archive.clone();
+            engine.runtime().spawn(async move {
+                restore_deferred_paused_torrents(
+                    session_for_paused,
+                    archive_for_paused,
+                    engine_dir,
+                    deferred_paused,
+                )
+                .await;
+            });
+        }
         let http_for_resume = engine.http.clone();
         engine.runtime().spawn(async move {
             http_for_resume.resume_restored();
         });
+        crate::util::startup_profile("engine.new.done");
         Ok(engine)
     }
 
@@ -1522,7 +1573,11 @@ fn snapshot_all(
                 .get(&record.info_hash)
                 .cloned()
                 .unwrap_or(VerifyState::NotChecked);
-            tasks.push(archived_task_view(record, verify));
+            tasks.push(archived_task_view(
+                record,
+                verify,
+                archive.file_views(record),
+            ));
         }
     }
     tasks.extend(http.snapshot());
@@ -1542,17 +1597,11 @@ fn snapshot_all(
     tasks
 }
 
-fn archived_task_view(record: &ArchivedBtTask, verify: VerifyState) -> TaskView {
-    let files: Vec<FileView> = record
-        .files
-        .iter()
-        .map(|file| FileView {
-            path: file.path.clone(),
-            size: file.size,
-            progress_bytes: file.size,
-            padding: file.padding,
-        })
-        .collect();
+fn archived_task_view(
+    record: &ArchivedBtTask,
+    verify: VerifyState,
+    files: Arc<Vec<FileView>>,
+) -> TaskView {
     let mut view = TaskView {
         id: record.id,
         info_hash: record.info_hash.clone(),
@@ -1571,7 +1620,7 @@ fn archived_task_view(record: &ArchivedBtTask, verify: VerifyState) -> TaskView 
         eta_secs: None,
         is_multi_file: record.is_multi_file,
         content_path: record.output_folder.clone(),
-        files: Arc::new(files),
+        files,
         trackers: record.trackers.clone(),
         error: None,
         finished: true,
@@ -1668,15 +1717,6 @@ fn snapshot_from_session(
     views
 }
 
-async fn wait_restored_initialization(session: &Arc<Session>, timeout: Duration) {
-    let handles: Vec<ManagedTorrentHandle> = session
-        .with_torrents(|iter| iter.map(|(_, handle)| handle.clone()).collect());
-    if handles.is_empty() {
-        return;
-    }
-    let waits = handles.iter().map(|handle| handle.wait_until_initialized());
-    let _ = tokio::time::timeout(timeout, futures_util::future::join_all(waits)).await;
-}
 
 fn load_bt_completed(data_dir: &Path) -> HashSet<String> {
     let path = data_dir.join(BT_COMPLETED_FILE);
@@ -1685,6 +1725,253 @@ fn load_bt_completed(data_dir: &Path) -> HashSet<String> {
         .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
         .map(|list| list.into_iter().collect())
         .unwrap_or_default()
+}
+
+/// 启动时从会话文件里暂时摘出的暂停任务记录；窗口就绪后再在后台重新加入 librqbit 会话。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeferredPausedTorrent {
+    id: usize,
+    info_hash: String,
+    #[serde(default)]
+    trackers: Vec<String>,
+    output_folder: String,
+    #[serde(default)]
+    only_files: Option<Vec<usize>>,
+}
+
+fn session_entry_info_hash(entry: &serde_json::Value) -> Option<String> {
+    entry
+        .get("info_hash")
+        .and_then(|value| value.as_str())
+        .map(|hash| hash.to_ascii_lowercase())
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let json = serde_json::to_vec(value).context("序列化 JSON 失败")?;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".bw.tmp");
+    let tmp = PathBuf::from(tmp_name);
+    fs::write(&tmp, &json)
+        .with_context(|| format!("写入临时文件失败：{}", tmp.display()))?;
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("替换文件失败：{}", path.display()));
+    }
+    Ok(())
+}
+
+/// 把会话中暂停且未完成的任务从 session.json 摘出，避免 librqbit 在启动时同步打开其全部文件。
+/// 原记录与种子文件保留在会话目录，后台恢复成功后再写回；完成缓存中的旧任务维持原恢复链路。
+fn suspend_paused_session_torrents(
+    engine_dir: &Path,
+    completed: &HashSet<String>,
+) -> Vec<DeferredPausedTorrent> {
+    let pending_path = engine_dir.join(PAUSED_PENDING_FILE);
+    let previous_pending: Vec<DeferredPausedTorrent> = fs::read_to_string(&pending_path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<DeferredPausedTorrent>>(&text).ok())
+        .unwrap_or_default();
+    let session_path = engine_dir.join("session.json");
+    let Ok(text) = fs::read_to_string(&session_path) else {
+        return Vec::new();
+    };
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Vec::new();
+    };
+    let Some(torrents) = root
+        .get_mut("torrents")
+        .and_then(|value| value.as_object_mut())
+    else {
+        return Vec::new();
+    };
+    let all_session_hashes: HashSet<String> = torrents
+        .values()
+        .filter_map(session_entry_info_hash)
+        .collect();
+    let mut suspended = Vec::new();
+    let mut suspended_hashes = HashSet::new();
+    let mut remove_ids = Vec::new();
+    for (id_text, entry) in torrents.iter() {
+        let paused = entry
+            .get("is_paused")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        if !paused {
+            continue;
+        }
+        let Some(hash) = session_entry_info_hash(entry) else {
+            continue;
+        };
+        // 旧版本遗留的已完成暂停任务仍需恢复后归档，继续交给 librqbit 正常恢复。
+        if completed.contains(&hash) {
+            continue;
+        }
+        let Ok(id) = id_text.parse::<usize>() else {
+            continue;
+        };
+        let Some(output_folder) = entry
+            .get("output_folder")
+            .and_then(|value| value.as_str())
+        else {
+            continue;
+        };
+        let trackers = entry
+            .get("trackers")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let only_files = entry
+            .get("only_files")
+            .and_then(|value| value.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_u64().map(|n| n as usize))
+                    .collect()
+            });
+        if !suspended_hashes.insert(hash.clone()) {
+            continue;
+        }
+        remove_ids.push(id_text.clone());
+        suspended.push(DeferredPausedTorrent {
+            id,
+            info_hash: hash,
+            trackers,
+            output_folder: output_folder.to_owned(),
+            only_files,
+        });
+    }
+    // 合并上次崩溃前未恢复完的条目，防止暂停任务丢失。
+    let mut seen_hashes = suspended_hashes;
+    for entry in previous_pending {
+        if all_session_hashes.contains(&entry.info_hash)
+            || !seen_hashes.insert(entry.info_hash.clone())
+        {
+            continue;
+        }
+        suspended.push(entry);
+    }
+    if suspended.is_empty() {
+        let _ = fs::remove_file(&pending_path);
+        return Vec::new();
+    }
+    suspended.sort_by_key(|entry| entry.id);
+    if write_json_atomic(&pending_path, &suspended).is_err() {
+        let _ = fs::remove_file(&pending_path);
+        return Vec::new();
+    }
+    for id_text in remove_ids {
+        torrents.remove(&id_text);
+    }
+    // session.json 写入失败时继续正常恢复；后台去重逻辑会跳过已在会话中的任务。
+    let _ = write_json_atomic(&session_path, &root);
+    suspended
+}
+
+fn persist_paused_pending(path: &Path, pending: &[DeferredPausedTorrent]) {
+    if pending.is_empty() {
+        let _ = fs::remove_file(path);
+    } else if let Err(err) = write_json_atomic(path, &pending) {
+        tracing::warn!(error = %format!("{err:#}"), "保存后台恢复列表失败");
+    }
+}
+
+async fn restore_deferred_paused_torrents(
+    session: Arc<Session>,
+    archive: ArchiveContext,
+    engine_dir: PathBuf,
+    pending: Vec<DeferredPausedTorrent>,
+) {
+    let pending_path = engine_dir.join(PAUSED_PENDING_FILE);
+    let mut failed: Vec<DeferredPausedTorrent> = Vec::new();
+    for (idx, entry) in pending.iter().enumerate() {
+        crate::util::startup_profile("deferred_paused.restore.start");
+        match restore_deferred_paused_torrent(&session, &archive, &engine_dir, entry).await {
+            Ok(()) => {
+                crate::util::startup_profile("deferred_paused.restore.done");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    info_hash = %entry.info_hash,
+                    error = %format!("{err:#}"),
+                    "后台恢复暂停任务失败"
+                );
+                failed.push(entry.clone());
+            }
+        }
+        let mut remaining = failed.clone();
+        remaining.extend(pending[idx + 1..].iter().cloned());
+        persist_paused_pending(&pending_path, &remaining);
+    }
+}
+
+async fn restore_deferred_paused_torrent(
+    session: &Arc<Session>,
+    archive: &ArchiveContext,
+    engine_dir: &Path,
+    entry: &DeferredPausedTorrent,
+) -> Result<()> {
+    let (already_managed, id_used) = session.with_torrents(|iter| {
+        let mut already_managed = false;
+        let mut id_used = false;
+        for (id, handle) in iter {
+            if handle.info_hash().as_string() == entry.info_hash {
+                already_managed = true;
+            }
+            if id == entry.id {
+                id_used = true;
+            }
+        }
+        (already_managed, id_used)
+    });
+    if already_managed {
+        return Ok(());
+    }
+    let torrent_path = engine_dir.join(format!("{}.torrent", entry.info_hash));
+    let torrent_bytes = fs::read(&torrent_path)
+        .with_context(|| format!("无法读取暂停任务的种子数据：{}", torrent_path.display()))?;
+    if torrent_bytes.is_empty() {
+        bail!("暂停任务的种子数据为空");
+    }
+    let options = AddTorrentOptions {
+        paused: true,
+        output_folder: Some(entry.output_folder.clone()),
+        only_files: entry.only_files.clone(),
+        overwrite: true,
+        preferred_id: if id_used { None } else { Some(entry.id) },
+        trackers: if entry.trackers.is_empty() {
+            None
+        } else {
+            Some(entry.trackers.clone())
+        },
+        ..Default::default()
+    };
+    let response = session
+        .add_torrent(
+            AddTorrent::TorrentFileBytes(Bytes::from(torrent_bytes)),
+            Some(options),
+        )
+        .await
+        .with_context(|| "无法把暂停任务重新加入下载会话")?;
+    if let Some(handle) = response.into_handle() {
+        tracing::info!(info_hash = %entry.info_hash, "后台恢复暂停任务");
+        if handle.is_paused() {
+            let session = session.clone();
+            let archive = archive.clone();
+            let restored = handle;
+            tokio::spawn(async move {
+                if restored.wait_until_initialized().await.is_ok() && restored.stats().finished {
+                    let _ = archive_completed_handle(&session, &restored, &archive).await;
+                }
+            });
+        }
+    }
+    Ok(())
 }
 
 fn save_bt_completed(data_dir: &Path, completed: &HashSet<String>) {
@@ -3791,6 +4078,134 @@ mod tests {
         assert_downloaded(&dir.path, &seed);
 
         drop(engine);
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
+    fn suspend_extracts_paused_session_tasks_without_losing_completed_cache() {
+        let dir = TestDir::new("defer-paused-json");
+        let session_dir = session_dir(&dir.path.join("data"));
+        fs::create_dir_all(&session_dir).unwrap();
+        let paused_hash = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let done_hash = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let active_hash = "cccccccccccccccccccccccccccccccccccccccc";
+        let root = serde_json::json!({
+            "torrents": {
+                "0": {
+                    "info_hash": done_hash,
+                    "trackers": [],
+                    "output_folder": "D:\\done",
+                    "only_files": null,
+                    "is_paused": true
+                },
+                "3": {
+                    "info_hash": paused_hash,
+                    "trackers": ["udp://tracker.example:6969/announce"],
+                    "output_folder": "D:\\paused",
+                    "only_files": [1, 2],
+                    "is_paused": true
+                },
+                "4": {
+                    "info_hash": active_hash,
+                    "trackers": [],
+                    "output_folder": "D:\\active",
+                    "only_files": null,
+                    "is_paused": false
+                }
+            }
+        });
+        fs::write(
+            session_dir.join("session.json"),
+            serde_json::to_vec(&root).unwrap(),
+        )
+        .unwrap();
+        let completed: HashSet<String> = [done_hash.to_string()].into_iter().collect();
+
+        let pending = suspend_paused_session_torrents(&session_dir, &completed);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, 3);
+        assert_eq!(pending[0].info_hash, paused_hash);
+        assert_eq!(pending[0].output_folder, "D:\\paused");
+        assert_eq!(pending[0].only_files, Some(vec![1, 2]));
+
+        let after: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(session_dir.join("session.json")).unwrap())
+                .unwrap();
+        let torrents = after["torrents"].as_object().unwrap();
+        assert!(torrents.contains_key("0"), "已完成缓存的旧任务应保留在会话中");
+        assert!(torrents.contains_key("4"), "正在运行的任务应保留在会话中");
+        assert!(!torrents.contains_key("3"), "暂停任务应被暂时摘出会话");
+        let saved: Vec<DeferredPausedTorrent> = serde_json::from_str(
+            &fs::read_to_string(session_dir.join(PAUSED_PENDING_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].info_hash, paused_hash);
+
+        // 模拟上次崩溃前尚未恢复：再次启动时应从待恢复文件找回该暂停任务。
+        let pending_again = suspend_paused_session_torrents(&session_dir, &completed);
+        assert_eq!(pending_again.len(), 1);
+        assert_eq!(pending_again[0].info_hash, paused_hash);
+    }
+
+    #[test]
+    fn paused_bt_task_restores_in_background_and_resumes() {
+        let dir = TestDir::new("defer-paused-resume");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let data = dir.path.join("data");
+
+        let engine = Engine::new(data.clone(), test_settings(&dir.path)).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_torrent(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.torrent_bytes,
+                &engine.download_dir(),
+                true,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 10, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_paused())
+        });
+        drop(engine);
+
+        let engine2 = Engine::new(data.clone(), test_settings(&dir.path)).unwrap();
+        wait_for(&engine2, 15, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_paused())
+        });
+        let pending_path = session_dir(&data).join(PAUSED_PENDING_FILE);
+        let started = Instant::now();
+        while pending_path.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!pending_path.exists(), "暂停任务恢复后待恢复记录应清理");
+
+        engine2
+            .runtime()
+            .block_on(resume_task_inner(
+                &engine2.session,
+                &engine2.settings,
+                &engine2.archive,
+                &hash,
+            ))
+            .unwrap();
+        wait_for(&engine2, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        assert_downloaded(&dir.path, &seed);
+        wait_archived(&engine2, &hash);
+        drop(engine2);
         seed_rt.block_on(seed.session.stop());
     }
 

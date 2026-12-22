@@ -107,6 +107,25 @@ fn is_cross_device_error(err: &io::Error) -> bool {
     false
 }
 
+/// 启动耗时追踪：仅在设置 BT_WIND_PROFILE_LOG 时向指定文件追加毫秒时间戳。
+pub fn startup_profile(label: &str) {
+    let Some(path) = std::env::var_os("BT_WIND_PROFILE_LOG") else {
+        return;
+    };
+    static PROFILE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PROFILE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    use std::io::Write;
+    if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let line = format!("{ms} {label}\n");
+        let _ = f.write_all(line.as_bytes());
+    }
+}
 pub fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

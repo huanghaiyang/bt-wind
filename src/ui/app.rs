@@ -93,9 +93,11 @@ impl BtWindApp {
 
     pub(crate) fn from_engine(ctx: &Context, engine: Engine) -> Self {
         theme::install(ctx);
+        bt_wind::util::startup_profile("ui.from_engine.theme_installed");
         let settings = engine.settings();
         let active_listen_port = engine.listening_port();
         let tasks = engine.cached_snapshot();
+        bt_wind::util::startup_profile("ui.from_engine.snapshot_taken");
         Self {
             boot_listen_port: settings.listen_port,
             boot_dht_enabled: settings.dht_enabled,
@@ -781,6 +783,12 @@ impl BtWindApp {
     /// 绘制整个应用界面（一帧）。脱离 eframe 也能在测试中直接驱动。
     pub(crate) fn show_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        static PROFILE_FIRST_FRAME: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        let first_frame = !PROFILE_FIRST_FRAME.swap(true, std::sync::atomic::Ordering::Relaxed);
+        if first_frame {
+            bt_wind::util::startup_profile("ui.first_frame.start");
+        }
 
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
@@ -851,6 +859,9 @@ impl BtWindApp {
             || self.tasks.iter().any(|task| task.migrating);
         let interval = if busy { 80 } else { 250 };
         ctx.request_repaint_after(Duration::from_millis(interval));
+        if first_frame {
+            bt_wind::util::startup_profile("ui.first_frame.end");
+        }
     }
 }
 
