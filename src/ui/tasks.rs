@@ -653,12 +653,15 @@ impl BtWindApp {
         let content_right = actions_left - 12.0;
         let content_w = (content_right - content_left).max(120.0);
 
+        let completed = task.status.is_completed();
+        let title_y = card.top() + if completed { 22.0 } else { 17.0 };
+
         // 标题 + 状态徽标
         let badge_font = theme::bold_font(11.5);
         let badge_w = widgets::measure_text(painter, style.label, badge_font) + 20.0;
         widgets::paint_badge(
             painter,
-            pos2(content_right, card.top() + 17.0),
+            pos2(content_right, title_y),
             style.label,
             style.fg,
             style.bg,
@@ -671,43 +674,45 @@ impl BtWindApp {
             (content_w - badge_w - 10.0).max(40.0),
         );
         painter.text(
-            pos2(content_left, card.top() + 17.0),
+            pos2(content_left, title_y),
             Align2::LEFT_CENTER,
             title,
             title_font,
             theme::TEXT,
         );
 
-        // 进度条 + 百分比
-        let bar_y = card.top() + 46.0;
-        let percent_font = theme::bold_font(13.0);
-        painter.text(
-            pos2(content_right, bar_y),
-            Align2::RIGHT_CENTER,
-            task_percent_text(task),
-            percent_font,
-            style.accent,
-        );
-        let bar_right = content_right - 54.0;
-        if bar_right - content_left > 24.0 {
-            let bar_rect = Rect::from_min_max(
-                pos2(content_left, bar_y - 3.0),
-                pos2(bar_right, bar_y + 3.0),
-            );
-            let animated = matches!(task.status, TaskStatus::Downloading) && !task.finished;
-            let phase = if animated {
-                Some(ui.input(|i| i.time) as f32)
-            } else {
-                None
-            };
-            widgets::paint_progress(
-                painter,
-                bar_rect,
-                task.progress,
+        // 进度条 + 百分比：已完成任务不再绘制进度条，避免与「已完成」状态重复。
+        if !completed {
+            let bar_y = card.top() + 46.0;
+            let percent_font = theme::bold_font(13.0);
+            painter.text(
+                pos2(content_right, bar_y),
+                Align2::RIGHT_CENTER,
+                task_percent_text(task),
+                percent_font,
                 style.accent,
-                theme::SLATE_SOFT,
-                phase,
             );
+            let bar_right = content_right - 54.0;
+            if bar_right - content_left > 24.0 {
+                let bar_rect = Rect::from_min_max(
+                    pos2(content_left, bar_y - 3.0),
+                    pos2(bar_right, bar_y + 3.0),
+                );
+                let animated = matches!(task.status, TaskStatus::Downloading) && !task.finished;
+                let phase = if animated {
+                    Some(ui.input(|i| i.time) as f32)
+                } else {
+                    None
+                };
+                widgets::paint_progress(
+                    painter,
+                    bar_rect,
+                    task.progress,
+                    style.accent,
+                    theme::SLATE_SOFT,
+                    phase,
+                );
+            }
         }
 
         // 元信息行
@@ -741,8 +746,9 @@ impl BtWindApp {
         } else {
             "等待获取文件列表…".to_string()
         };
+        let meta_y = card.top() + if completed { 53.0 } else { 68.0 };
         painter.text(
-            pos2(content_left, card.top() + 68.0),
+            pos2(content_left, meta_y),
             Align2::LEFT_CENTER,
             widgets::elide(painter, &meta_text, meta_font.clone(), content_w),
             meta_font,
@@ -750,7 +756,7 @@ impl BtWindApp {
         );
 
         // 底部状态与速度行
-        let bottom_y = card.top() + 91.0;
+        let bottom_y = card.top() + if completed { 79.0 } else { 91.0 };
         paint_task_summary(painter, task, content_left, content_right, bottom_y);
 
         // 操作按钮

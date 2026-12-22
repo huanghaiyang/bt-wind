@@ -11,7 +11,7 @@ use librqbit::{
     api::TorrentIdOrHash, limits::LimitsConfig, torrent_from_bytes,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -28,6 +28,11 @@ use tokio::{
     runtime::{Builder, Runtime},
     sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
 };
+
+/// 启动时等待已恢复任务完成快速校验的最长时间；超时后先返回界面，由后续快照继续刷新。
+const RESTORE_INIT_WAIT: Duration = Duration::from_millis(300);
+/// 已完成 BT 任务的轻量缓存，用于重启时在 librqbit 快速校验完成前直接展示「已完成」。
+const BT_COMPLETED_FILE: &str = "bt_completed.json";
 
 /// 磁力链接解析元数据、建立任务的最长等待时间。
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -184,6 +189,8 @@ pub struct Engine {
     events_rx: UnboundedReceiver<EngineEvent>,
     data_dir: PathBuf,
     http: Arc<HttpManager>,
+    /// 已下载完成的 BT 任务特征码缓存；重启校验期间用来保持「已完成」展示。
+    bt_completed: Arc<RwLock<HashSet<String>>>,
     /// 正在迁移位置的任务占位视图；迁移期间旧句柄被移除或路径尚未更新时保持界面可见。
     migrations: Arc<RwLock<HashMap<String, TaskView>>>,
     /// 后台线程维护的任务快照缓存，UI 线程只读缓存，避免被 librqbit 的会话锁阻塞。
@@ -216,15 +223,28 @@ impl Engine {
         }
         let settings = Arc::new(RwLock::new(settings));
         let http = HttpManager::load(data_dir.clone(), settings.clone(), events_tx.clone());
+        let bt_completed = Arc::new(RwLock::new(load_bt_completed(&data_dir)));
+        // 给恢复任务的快速校验一个短暂窗口，避免第一次快照把已完成任务显示成暂停/校验中。
+        let _ = runtime.block_on(async {
+            wait_restored_initialization(&session, RESTORE_INIT_WAIT).await;
+        });
         let migrations = Arc::new(RwLock::new(HashMap::new()));
-        let snapshot_cache = Arc::new(RwLock::new(snapshot_all(&session, &http, &migrations)));
+        let snapshot_cache = Arc::new(RwLock::new(snapshot_all(
+            &session,
+            &http,
+            &migrations,
+            &bt_completed,
+            &data_dir,
+        )));
         let snapshot_stop = Arc::new(AtomicBool::new(false));
         let snapshot_thread = spawn_snapshot_thread(
             session.clone(),
             http.clone(),
             migrations.clone(),
+            bt_completed.clone(),
             snapshot_cache.clone(),
             snapshot_stop.clone(),
+            data_dir.clone(),
         );
 
         let engine = Self {
@@ -235,6 +255,7 @@ impl Engine {
             events_rx,
             data_dir,
             http,
+            bt_completed,
             migrations,
             snapshot_cache,
             snapshot_stop,
@@ -297,7 +318,13 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> Vec<TaskView> {
-        snapshot_all(&self.session, &self.http, &self.migrations)
+        snapshot_all(
+            &self.session,
+            &self.http,
+            &self.migrations,
+            &self.bt_completed,
+            &self.data_dir,
+        )
     }
 
     /// 读取后台线程维护的任务快照，UI 线程调用不会阻塞在 librqbit 会话锁上。
@@ -525,10 +552,13 @@ impl Engine {
             return;
         }
         let session = self.session.clone();
+        let bt_completed = self.bt_completed.clone();
+        let data_dir = self.data_dir.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
             match delete_task_inner(&session, &info_hash, delete_files).await {
                 Ok(()) => {
+                    forget_bt_completed(&bt_completed, &data_dir, &info_hash);
                     let _ = tx.send(EngineEvent::TaskDeleted { info_hash });
                 }
                 Err(err) => {
@@ -657,14 +687,16 @@ fn spawn_snapshot_thread(
     session: Arc<Session>,
     http: Arc<HttpManager>,
     migrations: Arc<RwLock<HashMap<String, TaskView>>>,
+    bt_completed: Arc<RwLock<HashSet<String>>>,
     cache: Arc<RwLock<Vec<TaskView>>>,
     stop: Arc<AtomicBool>,
+    data_dir: PathBuf,
 ) -> Option<thread::Thread> {
     thread::Builder::new()
         .name("bt-wind-snapshot".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let snapshot = snapshot_all(&session, &http, &migrations);
+                let snapshot = snapshot_all(&session, &http, &migrations, &bt_completed, &data_dir);
                 if let Ok(mut guard) = cache.write() {
                     *guard = snapshot;
                 }
@@ -682,8 +714,10 @@ fn snapshot_all(
     session: &Session,
     http: &Arc<HttpManager>,
     migrations: &Arc<RwLock<HashMap<String, TaskView>>>,
+    bt_completed: &Arc<RwLock<HashSet<String>>>,
+    data_dir: &Path,
 ) -> Vec<TaskView> {
-    let mut tasks = snapshot_from_session(session);
+    let mut tasks = snapshot_from_session(session, bt_completed, data_dir);
     tasks.extend(http.snapshot());
     if let Ok(guard) = migrations.read() {
         for (hash, placeholder) in guard.iter() {
@@ -698,15 +732,92 @@ fn snapshot_all(
     tasks
 }
 
-fn snapshot_from_session(session: &Session) -> Vec<TaskView> {
+fn snapshot_from_session(
+    session: &Session,
+    bt_completed: &Arc<RwLock<HashSet<String>>>,
+    data_dir: &Path,
+) -> Vec<TaskView> {
     let mut handles: Vec<(usize, ManagedTorrentHandle)> = session.with_torrents(|iter| {
         iter.map(|(id, handle)| (id, handle.clone())).collect()
     });
     handles.sort_by_key(|(id, _)| *id);
-    handles
-        .into_iter()
-        .map(|(_, handle)| task_view(&handle))
-        .collect()
+    let cached = bt_completed
+        .read()
+        .map(|set| set.clone())
+        .unwrap_or_default();
+    let mut next = cached.clone();
+    let mut views = Vec::with_capacity(handles.len());
+    for (_, handle) in handles {
+        let hash = handle.info_hash().as_string();
+        let observation = observe_task_view(&handle, cached.contains(&hash));
+        if !observation.initializing {
+            // 初始化结束后以 librqbit 的真实状态为准，并更新完成缓存。
+            if observation.actual_finished {
+                next.insert(hash);
+            } else {
+                next.remove(&hash);
+            }
+        }
+        views.push(observation.view);
+    }
+    if next != cached {
+        if let Ok(mut guard) = bt_completed.write() {
+            if *guard != next {
+                *guard = next.clone();
+                save_bt_completed(data_dir, &next);
+            }
+        }
+    }
+    views
+}
+
+async fn wait_restored_initialization(session: &Arc<Session>, timeout: Duration) {
+    let handles: Vec<ManagedTorrentHandle> = session
+        .with_torrents(|iter| iter.map(|(_, handle)| handle.clone()).collect());
+    if handles.is_empty() {
+        return;
+    }
+    let waits = handles.iter().map(|handle| handle.wait_until_initialized());
+    let _ = tokio::time::timeout(timeout, futures_util::future::join_all(waits)).await;
+}
+
+fn load_bt_completed(data_dir: &Path) -> HashSet<String> {
+    let path = data_dir.join(BT_COMPLETED_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+        .map(|list| list.into_iter().collect())
+        .unwrap_or_default()
+}
+
+fn save_bt_completed(data_dir: &Path, completed: &HashSet<String>) {
+    let path = data_dir.join(BT_COMPLETED_FILE);
+    let mut list: Vec<&String> = completed.iter().collect();
+    list.sort();
+    let Ok(json) = serde_json::to_vec_pretty(&list) else {
+        return;
+    };
+    let tmp = data_dir.join(format!("{BT_COMPLETED_FILE}.tmp"));
+    if fs::write(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::write(&path, &json);
+        }
+    } else {
+        let _ = fs::write(&path, &json);
+    }
+}
+
+fn forget_bt_completed(
+    bt_completed: &Arc<RwLock<HashSet<String>>>,
+    data_dir: &Path,
+    info_hash: &str,
+) {
+    if let Ok(mut guard) = bt_completed.write() {
+        if guard.remove(info_hash) {
+            save_bt_completed(data_dir, &guard);
+        }
+    }
 }
 
 /// 迁移 HTTP 直链任务的文件。
@@ -739,7 +850,7 @@ async fn migrate_bt_task(
     let target_dir = Settings::validate_download_dir(target_dir)?;
     let handle = find_handle(session, info_hash)
         .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
-    let view = task_view(&handle);
+    let view = task_view(&handle, false);
     if !view.finished {
         bail!("仅支持迁移已下载完成的任务");
     }
@@ -1344,8 +1455,20 @@ fn display_name(handle: &ManagedTorrentHandle) -> String {
         .unwrap_or_else(|| format!("任务 {}", handle.id()))
 }
 
-fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
+struct TaskViewObservation {
+    view: TaskView,
+    initializing: bool,
+    actual_finished: bool,
+}
+
+fn task_view(handle: &ManagedTorrentHandle, completed_hint: bool) -> TaskView {
+    observe_task_view(handle, completed_hint).view
+}
+
+fn observe_task_view(handle: &ManagedTorrentHandle, completed_hint: bool) -> TaskViewObservation {
     let stats = handle.stats();
+    let initializing = matches!(stats.state, TorrentStatsState::Initializing { .. });
+    let actual_finished = stats.finished;
     let has_metadata = handle.with_metadata(|_| ()).is_ok();
     let name = display_name(handle);
     let content_path = handle.output_folder().to_path_buf();
@@ -1380,15 +1503,25 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
     trackers.sort();
 
     let total_bytes = stats.total_bytes;
-    let progress_bytes = stats.progress_bytes.min(total_bytes.max(stats.progress_bytes));
-    let finished = stats.finished;
-    let progress = if finished {
+    let mut progress_bytes = stats.progress_bytes.min(total_bytes.max(stats.progress_bytes));
+    let mut finished = stats.finished;
+    let mut progress = if finished {
         1.0
     } else if total_bytes > 0 {
         (progress_bytes as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32
     } else {
         0.0
     };
+    // 已确认完成的 BT 任务在重启后的快速校验/初始化阶段仍按「已完成」展示，
+    // 避免进度条从 0 重新出现或短暂显示成「已暂停」。
+    if completed_hint && initializing {
+        finished = true;
+        progress_bytes = total_bytes.max(stats.progress_bytes);
+        progress = 1.0;
+        for file in &mut files {
+            file.progress_bytes = file.size;
+        }
+    }
 
     let (download_bps, upload_bps, peers_live, peers_seen) = match stats.live.as_ref() {
         Some(live) => (
@@ -1437,31 +1570,35 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
         TorrentStatsState::Paused => TaskStatus::Paused,
     };
 
-    TaskView {
-        id: handle.id(),
-        info_hash,
-        name,
-        status,
-        kind: TaskKind::Torrent,
-        url: String::new(),
-        total_bytes,
-        progress_bytes,
-        progress,
-        download_bps,
-        upload_bps,
-        uploaded_bytes: stats.uploaded_bytes,
-        peers_live,
-        peers_seen,
-        eta_secs,
-        is_multi_file,
-        content_path,
-        files: Arc::new(files),
-        trackers,
-        error: stats.error,
-        finished,
-        seeding,
-        has_metadata,
-        migrating: false,
+    TaskViewObservation {
+        view: TaskView {
+            id: handle.id(),
+            info_hash,
+            name,
+            status,
+            kind: TaskKind::Torrent,
+            url: String::new(),
+            total_bytes,
+            progress_bytes,
+            progress,
+            download_bps,
+            upload_bps,
+            uploaded_bytes: stats.uploaded_bytes,
+            peers_live,
+            peers_seen,
+            eta_secs,
+            is_multi_file,
+            content_path,
+            files: Arc::new(files),
+            trackers,
+            error: stats.error,
+            finished,
+            seeding,
+            has_metadata,
+            migrating: false,
+        },
+        initializing,
+        actual_finished,
     }
 }
 
@@ -2287,6 +2424,92 @@ mod tests {
         assert!(deleted, "应收到任务删除事件");
         assert!(engine2.snapshot().is_empty());
         assert!(!moved_path.exists(), "删除任务并勾选删除文件后文件应移除");
+    }
+
+    #[test]
+    fn restart_shows_completed_task_immediately_without_progress_bar_state() {
+        let dir = TestDir::new("restart-completed");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_magnet(
+                &engine.session,
+                &engine.settings,
+                &seed.magnet,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.handle.info_hash().as_string();
+        wait_for(&engine, 30, |tasks| {
+            tasks.iter().any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        wait_for(&engine, 10, |_| {
+            find_handle(&engine.session, &hash)
+                .map(|handle| handle.is_paused())
+                .unwrap_or(false)
+        });
+        drop(engine);
+
+        // 模拟旧版本数据：删除完成缓存后首次启动也不应把已完成任务显示成进度条状态。
+        let cache_path = dir.path.join("data").join(BT_COMPLETED_FILE);
+        let _ = fs::remove_file(&cache_path);
+        let engine2 = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let first = engine2.snapshot();
+        let task = first
+            .iter()
+            .find(|t| t.info_hash == hash)
+            .expect("重启后应恢复任务");
+        assert_eq!(task.status, TaskStatus::Completed, "重启后首次快照应直接为已完成");
+        assert!(task.finished);
+        assert_eq!(task.progress, 1.0);
+        assert_eq!(task.progress_bytes, task.total_bytes);
+        assert!(
+            cache_path.exists(),
+            "快照线程应写入 BT 完成缓存：{}",
+            cache_path.display()
+        );
+        drop(engine2);
+
+        // 再次启动时直接读取完成缓存，任务仍立即显示为已完成。
+        let mut engine3 = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let again = engine3.snapshot();
+        let task = again
+            .iter()
+            .find(|t| t.info_hash == hash)
+            .expect("第二次重启应恢复任务");
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert_eq!(task.progress, 1.0);
+        let cached: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+        assert!(cached.iter().any(|entry| entry == &hash));
+
+        // 删除任务后完成缓存应同步清理，避免以后重新添加同一任务时误显示已完成。
+        engine3.delete_task(hash.clone(), true);
+        let started = Instant::now();
+        let mut deleted = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            for event in engine3.drain_events() {
+                if let EngineEvent::TaskDeleted { info_hash } = event {
+                    if info_hash == hash {
+                        deleted = true;
+                    }
+                }
+            }
+            if deleted {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(deleted, "应收到任务删除事件");
+        let cached: Vec<String> =
+            serde_json::from_str(&fs::read_to_string(&cache_path).unwrap_or_default()).unwrap_or_default();
+        assert!(!cached.iter().any(|entry| entry == &hash));
+        drop(engine3);
+        seed_rt.block_on(seed.session.stop());
     }
 
     #[test]

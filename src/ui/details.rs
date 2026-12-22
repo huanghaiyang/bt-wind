@@ -225,10 +225,15 @@ impl BtWindApp {
         let px = card.left() + 14.0;
         let pw = card.width() - 28.0;
 
+        let show_progress = !task.finished;
         painter.text(
             pos2(px, card.top() + 16.0),
             Align2::LEFT_TOP,
-            task_percent_text(task),
+            if show_progress {
+                task_percent_text(task)
+            } else {
+                "已完成".to_string()
+            },
             theme::bold_font(27.0),
             style.accent,
         );
@@ -264,13 +269,23 @@ impl BtWindApp {
             theme::TEXT_SUB,
         );
 
-        let bar_rect = Rect::from_min_size(pos2(px, card.top() + 58.0), vec2(pw, 8.0));
-        let phase = if matches!(task.status, TaskStatus::Downloading) && !task.finished {
-            Some(ui.input(|i| i.time) as f32)
+        if show_progress {
+            let bar_rect = Rect::from_min_size(pos2(px, card.top() + 58.0), vec2(pw, 8.0));
+            let phase = if matches!(task.status, TaskStatus::Downloading) && !task.finished {
+                Some(ui.input(|i| i.time) as f32)
+            } else {
+                None
+            };
+            widgets::paint_progress(&painter, bar_rect, task.progress, style.accent, theme::SLATE_SOFT, phase);
         } else {
-            None
-        };
-        widgets::paint_progress(&painter, bar_rect, task.progress, style.accent, theme::SLATE_SOFT, phase);
+            painter.text(
+                pos2(px, card.top() + 62.0),
+                Align2::LEFT_CENTER,
+                "下载完成，文件已完整保存到本地",
+                theme::font(11.5),
+                theme::TEXT_SUB,
+            );
+        }
 
         let row_y = card.top() + 96.0;
         let down_text = format!("↓ {}", format_speed(task.download_bps));
@@ -508,7 +523,7 @@ impl BtWindApp {
                                     theme::TEXT_MUTED,
                                 );
                                 let bar_right = row.right() - 10.0 - size_w - 8.0;
-                                if bar_right - (row.left() + 28.0) > 20.0 {
+                                if !task.finished && bar_right - (row.left() + 28.0) > 20.0 {
                                     let bar = Rect::from_min_max(
                                         pos2(row.left() + 28.0, row.top() + 32.0),
                                         pos2(bar_right, row.top() + 36.0),
