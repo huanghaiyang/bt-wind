@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use bt_wind::{
-    TaskStatus, TaskView,
+    TaskKind, TaskStatus, TaskView,
     util::{format_bytes, format_eta, format_speed, percent_text},
 };
 
@@ -83,6 +83,31 @@ pub(crate) fn status_style(status: &TaskStatus) -> StatusStyle {
             icon: Icon::Alert,
             spinner: false,
         },
+    }
+}
+
+pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
+    if task.migrating {
+        return StatusStyle {
+            label: "迁移中",
+            fg: theme::PURPLE,
+            bg: theme::PURPLE_SOFT,
+            accent: theme::PURPLE,
+            soft: theme::PURPLE_SOFT,
+            icon: Icon::Loader,
+            spinner: true,
+        };
+    }
+    status_style(&task.status)
+}
+
+pub(crate) fn task_percent_text(task: &TaskView) -> String {
+    if task.finished {
+        "100%".to_string()
+    } else if task.kind == TaskKind::Http && task.total_bytes == 0 {
+        "—".to_string()
+    } else {
+        percent_text(task.progress, task.finished)
     }
 }
 
@@ -187,7 +212,7 @@ impl BtWindApp {
                 icons::paint(
                     ui.painter(),
                     Rect::from_center_size(tile.center(), vec2(20.0, 20.0)),
-                    Icon::Magnet,
+                    Icon::Link,
                     theme::PRIMARY,
                     1.9,
                 );
@@ -210,7 +235,7 @@ impl BtWindApp {
                                 .margin(Margin::same(0))
                                 .desired_width(f32::INFINITY)
                                 .hint_text(theme::text(
-                                    "粘贴磁力链接或 40 位特征码，按回车开始下载",
+                                    "粘贴下载直链、磁力链接或 40 位特征码，按回车开始",
                                     13.5,
                                     theme::TEXT_MUTED,
                                 ))
@@ -553,7 +578,7 @@ impl BtWindApp {
             .on_hover_cursor(CursorIcon::PointingHand);
         let selected = self.selected_hash.as_deref() == Some(task.info_hash.as_str());
         let hovered = row_response.hovered();
-        let style = status_style(&task.status);
+        let style = task_status_style(task);
 
         let painter = ui.painter();
         let bg = if selected {
@@ -610,11 +635,16 @@ impl BtWindApp {
         // 右侧操作按钮布局
         let action_size = 34.0;
         let action_gap = 4.0;
-        let action_count = if task.status.is_completed() || matches!(task.status, TaskStatus::Error(_)) {
+        let http_retry =
+            task.kind == TaskKind::Http && matches!(task.status, TaskStatus::Error(_));
+        let action_count = if http_retry {
+            3
+        } else if task.status.is_completed() || matches!(task.status, TaskStatus::Error(_)) {
             2
         } else {
             3
         };
+        let actions_enabled = !task.migrating;
         let actions_w = action_count as f32 * action_size + (action_count as f32 - 1.0) * action_gap;
         let actions_left = card.right() - 14.0 - actions_w;
         let actions_y = card.center().y - action_size * 0.5;
@@ -654,7 +684,7 @@ impl BtWindApp {
         painter.text(
             pos2(content_right, bar_y),
             Align2::RIGHT_CENTER,
-            percent_text(task.progress, task.finished),
+            task_percent_text(task),
             percent_font,
             style.accent,
         );
@@ -684,6 +714,19 @@ impl BtWindApp {
         let meta_font = theme::font(12.0);
         let meta_text = if !task.has_metadata {
             "正在获取种子信息…".to_string()
+        } else if task.kind == TaskKind::Http {
+            if task.total_bytes > 0 {
+                format!(
+                    "{} / {}  ·  直链文件",
+                    format_bytes(task.progress_bytes),
+                    format_bytes(task.total_bytes)
+                )
+            } else {
+                format!(
+                    "已下载 {}  ·  服务器未提供文件大小",
+                    format_bytes(task.progress_bytes)
+                )
+            }
         } else if task.total_bytes > 0 {
             let mut parts = vec![format!(
                 "{} / {}",
@@ -725,9 +768,10 @@ impl BtWindApp {
                     Icon::Pause,
                     IconButtonStyle::neutral(),
                     "暂停下载",
-                    true,
+                    actions_enabled,
                 )
                 .clicked()
+                    && actions_enabled
                 {
                     self.engine.pause_task(task.info_hash.clone());
                     self.force_refresh = true;
@@ -745,9 +789,31 @@ impl BtWindApp {
                     Icon::Play,
                     IconButtonStyle::primary(),
                     "继续下载",
-                    true,
+                    actions_enabled,
                 )
                 .clicked()
+                    && actions_enabled
+                {
+                    self.engine.resume_task(task.info_hash.clone());
+                    self.force_refresh = true;
+                    action_clicked = true;
+                }
+                x += action_size + action_gap;
+            }
+            TaskStatus::Error(_) if task.kind == TaskKind::Http => {
+                let rect = Rect::from_min_size(pos2(x, actions_y), vec2(action_size, action_size));
+                let id = ui.scope_id().with(("task_action", task.info_hash.as_str(), "retry"));
+                if widgets::icon_button_at(
+                    ui,
+                    rect,
+                    id,
+                    Icon::Play,
+                    IconButtonStyle::primary(),
+                    "重试下载",
+                    actions_enabled,
+                )
+                .clicked()
+                    && actions_enabled
                 {
                     self.engine.resume_task(task.info_hash.clone());
                     self.force_refresh = true;
@@ -762,16 +828,22 @@ impl BtWindApp {
         {
             let rect = Rect::from_min_size(pos2(x, actions_y), vec2(action_size, action_size));
             let id = ui.scope_id().with(("task_action", task.info_hash.as_str(), "folder"));
+            let tip = if task.migrating {
+                "正在迁移位置"
+            } else {
+                "打开所在文件夹"
+            };
             if widgets::icon_button_at(
                 ui,
                 rect,
                 id,
                 Icon::Folder,
                 IconButtonStyle::neutral(),
-                "打开所在文件夹",
-                true,
+                tip,
+                actions_enabled,
             )
             .clicked()
+                && actions_enabled
             {
                 self.open_task_folder(task);
                 action_clicked = true;
@@ -790,9 +862,10 @@ impl BtWindApp {
                 Icon::Trash,
                 IconButtonStyle::danger(),
                 "删除任务",
-                true,
+                actions_enabled,
             )
             .clicked()
+                && actions_enabled
             {
                 self.request_delete(task);
                 action_clicked = true;
@@ -805,7 +878,7 @@ impl BtWindApp {
         if row_response.clicked() && !action_clicked && !pointer_in_actions {
             self.selected_hash = Some(task.info_hash.clone());
         }
-        if row_response.double_clicked() && task.status.is_completed() {
+        if row_response.double_clicked() && task.status.is_completed() && !task.migrating {
             self.open_task_folder(task);
         }
     }
@@ -845,7 +918,7 @@ impl BtWindApp {
         painter.text(
             pos2(cx, cy + 37.0),
             Align2::CENTER_CENTER,
-            "粘贴磁力链接，或打开 .torrent 文件，开始纯粹的下载体验",
+            "粘贴下载直链或磁力链接，或打开 .torrent 文件，开始纯粹的下载体验",
             theme::font(13.5),
             theme::TEXT_SUB,
         );
@@ -916,7 +989,7 @@ impl BtWindApp {
         let (title, desc) = if !self.search.trim().is_empty() {
             (
                 "没有找到匹配的任务",
-                format!("没有名称或特征码包含“{}”的任务，换个关键词试试", self.search.trim()),
+                format!("没有名称或链接包含“{}”的任务，换个关键词试试", self.search.trim()),
             )
         } else {
             match self.page {
@@ -1049,6 +1122,22 @@ fn paint_task_summary(
     let color_sub = theme::TEXT_SUB;
     let color_muted = theme::TEXT_MUTED;
 
+    if task.migrating {
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(
+                painter,
+                "正在迁移位置，请稍候…",
+                bold.clone(),
+                right - left,
+            ),
+            bold,
+            theme::PURPLE,
+        );
+        return;
+    }
+
     match &task.status {
         TaskStatus::Downloading => {
             let mut x = left;
@@ -1057,27 +1146,41 @@ fn paint_task_summary(
             painter.text(pos2(x, center_y), Align2::LEFT_CENTER, &s, bold.clone(), down_color);
             x += widgets::measure_text(painter, &s, bold.clone()) + 14.0;
 
-            let up_color = if task.upload_bps > 0 { theme::TEAL } else { color_muted };
-            let s = format!("↑ {}", format_speed(task.upload_bps));
-            painter.text(pos2(x, center_y), Align2::LEFT_CENTER, &s, font.clone(), up_color);
-            x += widgets::measure_text(painter, &s, font.clone()) + 12.0;
-
-            let nodes = if task.peers_live > 0 {
-                format!("·  {} 个节点已连接", task.peers_live)
-            } else if task.peers_seen > 0 {
-                format!("·  发现 {} 个节点，正在连接", task.peers_seen)
+            if task.kind == TaskKind::Http {
+                let label = "·  直链下载";
+                let max_w = (right - x - 92.0).max(0.0);
+                if max_w > 50.0 {
+                    painter.text(
+                        pos2(x, center_y),
+                        Align2::LEFT_CENTER,
+                        widgets::elide(painter, label, font.clone(), max_w),
+                        font.clone(),
+                        color_sub,
+                    );
+                }
             } else {
-                "·  正在寻找节点…".to_string()
-            };
-            let max_nodes_w = (right - x - 92.0).max(0.0);
-            if max_nodes_w > 40.0 {
-                painter.text(
-                    pos2(x, center_y),
-                    Align2::LEFT_CENTER,
-                    widgets::elide(painter, &nodes, font.clone(), max_nodes_w),
-                    font.clone(),
-                    color_sub,
-                );
+                let up_color = if task.upload_bps > 0 { theme::TEAL } else { color_muted };
+                let s = format!("↑ {}", format_speed(task.upload_bps));
+                painter.text(pos2(x, center_y), Align2::LEFT_CENTER, &s, font.clone(), up_color);
+                x += widgets::measure_text(painter, &s, font.clone()) + 12.0;
+
+                let nodes = if task.peers_live > 0 {
+                    format!("·  {} 个节点已连接", task.peers_live)
+                } else if task.peers_seen > 0 {
+                    format!("·  发现 {} 个节点，正在连接", task.peers_seen)
+                } else {
+                    "·  正在寻找节点…".to_string()
+                };
+                let max_nodes_w = (right - x - 92.0).max(0.0);
+                if max_nodes_w > 40.0 {
+                    painter.text(
+                        pos2(x, center_y),
+                        Align2::LEFT_CENTER,
+                        widgets::elide(painter, &nodes, font.clone(), max_nodes_w),
+                        font.clone(),
+                        color_sub,
+                    );
+                }
             }
             if let Some(eta) = task.eta_secs {
                 painter.text(
@@ -1132,7 +1235,9 @@ fn paint_task_summary(
             );
         }
         TaskStatus::Completed => {
-            let text = if task.seeding && task.upload_bps > 0 {
+            let text = if task.kind == TaskKind::Http {
+                "已完成  ·  文件已保存到本地".to_string()
+            } else if task.seeding && task.upload_bps > 0 {
                 format!("已完成  ·  正在做种  ↑ {}", format_speed(task.upload_bps))
             } else if task.seeding {
                 "已完成  ·  做种中".to_string()

@@ -401,13 +401,18 @@ dependencies = [
  "bytes",
  "directories",
  "eframe",
+ "futures-util",
  "librqbit",
+ "percent-encoding",
+ "reqwest",
  "rfd",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "url",
  "winresource",
 ]
 

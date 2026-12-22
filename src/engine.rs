@@ -1,6 +1,7 @@
 use crate::{
+    http::{HttpManager, add_http_task},
     settings::{Settings, session_dir},
-    util::kib_to_bps_limit,
+    util::{kib_to_bps_limit, move_path_blocking},
 };
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -10,6 +11,7 @@ use librqbit::{
     api::TorrentIdOrHash, limits::LimitsConfig, torrent_from_bytes,
 };
 use std::{
+    collections::HashMap,
     fs,
     net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
@@ -60,6 +62,12 @@ impl TaskStatus {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskKind {
+    Torrent,
+    Http,
+}
+
 #[derive(Debug, Clone)]
 pub struct FileView {
     pub path: String,
@@ -85,6 +93,9 @@ pub struct TaskView {
     pub info_hash: String,
     pub name: String,
     pub status: TaskStatus,
+    pub kind: TaskKind,
+    /// HTTP 直链任务对应的下载地址；BT 任务为空字符串。
+    pub url: String,
     pub total_bytes: u64,
     pub progress_bytes: u64,
     pub progress: f32,
@@ -94,7 +105,10 @@ pub struct TaskView {
     pub peers_live: u32,
     pub peers_seen: u32,
     pub eta_secs: Option<u64>,
-    /// 该任务的内容根目录：单文件任务为保存目录，多文件任务为“保存目录/种子名”。
+    /// BT 多文件任务为 true（内容为「保存目录/种子名」文件夹）；单文件 BT 与 HTTP 为 false。
+    pub is_multi_file: bool,
+    /// 该任务的内容根目录：单文件任务为保存目录，多文件任务为“保存目录/种子名”；
+    /// HTTP 任务为最终保存的完整文件路径。
     pub content_path: PathBuf,
     /// 文件列表使用 Arc 共享，界面每帧筛选/克隆任务时不会深拷贝大文件列表。
     pub files: Arc<Vec<FileView>>,
@@ -103,6 +117,8 @@ pub struct TaskView {
     pub finished: bool,
     pub seeding: bool,
     pub has_metadata: bool,
+    /// 正在后台迁移已下载的文件到新位置。
+    pub migrating: bool,
 }
 
 impl TaskView {
@@ -167,6 +183,9 @@ pub struct Engine {
     events_tx: UnboundedSender<EngineEvent>,
     events_rx: UnboundedReceiver<EngineEvent>,
     data_dir: PathBuf,
+    http: Arc<HttpManager>,
+    /// 正在迁移位置的任务占位视图；迁移期间旧句柄被移除或路径尚未更新时保持界面可见。
+    migrations: Arc<RwLock<HashMap<String, TaskView>>>,
     /// 后台线程维护的任务快照缓存，UI 线程只读缓存，避免被 librqbit 的会话锁阻塞。
     snapshot_cache: Arc<RwLock<Vec<TaskView>>>,
     snapshot_stop: Arc<AtomicBool>,
@@ -195,11 +214,15 @@ impl Engine {
         if let Some(message) = warning {
             let _ = events_tx.send(EngineEvent::Notice { message });
         }
-
-        let snapshot_cache = Arc::new(RwLock::new(snapshot_from_session(&session)));
+        let settings = Arc::new(RwLock::new(settings));
+        let http = HttpManager::load(data_dir.clone(), settings.clone(), events_tx.clone());
+        let migrations = Arc::new(RwLock::new(HashMap::new()));
+        let snapshot_cache = Arc::new(RwLock::new(snapshot_all(&session, &http, &migrations)));
         let snapshot_stop = Arc::new(AtomicBool::new(false));
         let snapshot_thread = spawn_snapshot_thread(
             session.clone(),
+            http.clone(),
+            migrations.clone(),
             snapshot_cache.clone(),
             snapshot_stop.clone(),
         );
@@ -207,15 +230,24 @@ impl Engine {
         let engine = Self {
             runtime: Some(runtime),
             session,
-            settings: Arc::new(RwLock::new(settings)),
+            settings,
             events_tx,
             events_rx,
             data_dir,
+            http,
+            migrations,
             snapshot_cache,
             snapshot_stop,
             snapshot_thread,
         };
-        engine.spawn_restored_watchers();
+        {
+            let _entered = engine.runtime().enter();
+            engine.spawn_restored_watchers();
+        }
+        let http_for_resume = engine.http.clone();
+        engine.runtime().spawn(async move {
+            http_for_resume.resume_restored();
+        });
         Ok(engine)
     }
 
@@ -265,7 +297,7 @@ impl Engine {
     }
 
     pub fn snapshot(&self) -> Vec<TaskView> {
-        snapshot_from_session(&self.session)
+        snapshot_all(&self.session, &self.http, &self.migrations)
     }
 
     /// 读取后台线程维护的任务快照，UI 线程调用不会阻塞在 librqbit 会话锁上。
@@ -368,7 +400,66 @@ impl Engine {
         });
     }
 
+    /// 添加 HTTP/HTTPS 普通下载直链。
+    pub fn add_http(&self, url: String, target_dir: PathBuf, paused: bool) {
+        let manager = self.http.clone();
+        let settings = self.settings.clone();
+        let tx = self.events_tx.clone();
+        self.runtime().spawn(async move {
+            match add_http_task(manager, settings, &url, &target_dir, paused).await {
+                Ok((info_hash, name, already_managed)) => {
+                    let _ = tx.send(EngineEvent::TaskAdded {
+                        info_hash,
+                        name,
+                        already_managed,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(EngineEvent::AddFailed {
+                        message: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    fn is_migrating(&self, info_hash: &str) -> bool {
+        self.migrations
+            .read()
+            .map(|guard| guard.contains_key(info_hash))
+            .unwrap_or(false)
+    }
+
+    fn reject_if_migrating(&self, info_hash: &str, action: &str) -> bool {
+        if self.is_migrating(info_hash) {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: action.to_string(),
+                message: "任务正在迁移位置，请稍候".to_string(),
+            });
+            self.request_snapshot_refresh();
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn pause_task(&self, info_hash: String) {
+        if self.reject_if_migrating(&info_hash, "暂停任务") {
+            return;
+        }
+        if self.http.contains(&info_hash) {
+            let http = self.http.clone();
+            let tx = self.events_tx.clone();
+            self.runtime().spawn(async move {
+                if let Err(err) = http.pause_task(&info_hash).await {
+                    let _ = tx.send(EngineEvent::ActionFailed {
+                        action: "暂停任务".to_string(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            });
+            return;
+        }
         let session = self.session.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
@@ -382,6 +473,22 @@ impl Engine {
     }
 
     pub fn resume_task(&self, info_hash: String) {
+        if self.reject_if_migrating(&info_hash, "继续下载") {
+            return;
+        }
+        if self.http.contains(&info_hash) {
+            let http = self.http.clone();
+            let tx = self.events_tx.clone();
+            self.runtime().spawn(async move {
+                if let Err(err) = http.resume_task(&info_hash).await {
+                    let _ = tx.send(EngineEvent::ActionFailed {
+                        action: "继续下载".to_string(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            });
+            return;
+        }
         let session = self.session.clone();
         let settings = self.settings.clone();
         let tx = self.events_tx.clone();
@@ -396,6 +503,27 @@ impl Engine {
     }
 
     pub fn delete_task(&self, info_hash: String, delete_files: bool) {
+        if self.reject_if_migrating(&info_hash, "删除任务") {
+            return;
+        }
+        if self.http.contains(&info_hash) {
+            let http = self.http.clone();
+            let tx = self.events_tx.clone();
+            self.runtime().spawn(async move {
+                match http.delete_task(&info_hash, delete_files).await {
+                    Ok(()) => {
+                        let _ = tx.send(EngineEvent::TaskDeleted { info_hash });
+                    }
+                    Err(err) => {
+                        let _ = tx.send(EngineEvent::ActionFailed {
+                            action: "删除任务".to_string(),
+                            message: format!("{err:#}"),
+                        });
+                    }
+                }
+            });
+            return;
+        }
         let session = self.session.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
@@ -406,6 +534,89 @@ impl Engine {
                 Err(err) => {
                     let _ = tx.send(EngineEvent::ActionFailed {
                         action: "删除任务".to_string(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+    }
+
+    /// 将已下载完成的任务迁移到新的保存位置（后台执行，完成后通过事件通知）。
+    pub fn migrate_task(&self, info_hash: String, target_dir: PathBuf) {
+        if self.is_migrating(&info_hash) {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: "迁移位置".to_string(),
+                message: "任务正在迁移位置，请稍候".to_string(),
+            });
+            return;
+        }
+        let Some(view) = self
+            .snapshot()
+            .into_iter()
+            .find(|task| task.info_hash == info_hash)
+        else {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: "迁移位置".to_string(),
+                message: "任务不存在或已被删除".to_string(),
+            });
+            return;
+        };
+        if !view.status.is_completed() && !view.finished {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: "迁移位置".to_string(),
+                message: "仅支持迁移已下载完成的任务".to_string(),
+            });
+            return;
+        }
+
+        let mut placeholder = view.clone();
+        placeholder.migrating = true;
+        {
+            let Ok(mut guard) = self.migrations.write() else {
+                let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                    action: "迁移位置".to_string(),
+                    message: "迁移状态锁已损坏".to_string(),
+                });
+                return;
+            };
+            if guard.contains_key(&info_hash) {
+                let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                    action: "迁移位置".to_string(),
+                    message: "任务正在迁移位置，请稍候".to_string(),
+                });
+                return;
+            }
+            guard.insert(info_hash.clone(), placeholder);
+        }
+        self.request_snapshot_refresh();
+
+        let session = self.session.clone();
+        let settings = self.settings.clone();
+        let http = self.http.clone();
+        let migrations = self.migrations.clone();
+        let tx = self.events_tx.clone();
+        let refresh_thread = self.snapshot_thread.clone();
+        let kind = view.kind;
+        let hash_for_task = info_hash.clone();
+        self.runtime().spawn(async move {
+            let result = if kind == TaskKind::Http {
+                migrate_http_task(&http, &hash_for_task, &target_dir).await
+            } else {
+                migrate_bt_task(&session, &settings, &hash_for_task, &target_dir).await
+            };
+            if let Ok(mut guard) = migrations.write() {
+                guard.remove(&hash_for_task);
+            }
+            if let Some(thread) = refresh_thread {
+                thread.unpark();
+            }
+            match result {
+                Ok(message) => {
+                    let _ = tx.send(EngineEvent::Notice { message });
+                }
+                Err(err) => {
+                    let _ = tx.send(EngineEvent::ActionFailed {
+                        action: "迁移位置".to_string(),
                         message: format!("{err:#}"),
                     });
                 }
@@ -444,6 +655,8 @@ impl Drop for Engine {
 /// 工作移到独立线程，UI 只读取缓存。
 fn spawn_snapshot_thread(
     session: Arc<Session>,
+    http: Arc<HttpManager>,
+    migrations: Arc<RwLock<HashMap<String, TaskView>>>,
     cache: Arc<RwLock<Vec<TaskView>>>,
     stop: Arc<AtomicBool>,
 ) -> Option<thread::Thread> {
@@ -451,7 +664,7 @@ fn spawn_snapshot_thread(
         .name("bt-wind-snapshot".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let snapshot = snapshot_from_session(&session);
+                let snapshot = snapshot_all(&session, &http, &migrations);
                 if let Ok(mut guard) = cache.write() {
                     *guard = snapshot;
                 }
@@ -465,6 +678,26 @@ fn spawn_snapshot_thread(
         .map(|handle| handle.thread().clone())
 }
 
+fn snapshot_all(
+    session: &Session,
+    http: &Arc<HttpManager>,
+    migrations: &Arc<RwLock<HashMap<String, TaskView>>>,
+) -> Vec<TaskView> {
+    let mut tasks = snapshot_from_session(session);
+    tasks.extend(http.snapshot());
+    if let Ok(guard) = migrations.read() {
+        for (hash, placeholder) in guard.iter() {
+            if let Some(existing) = tasks.iter_mut().find(|task| &task.info_hash == hash) {
+                *existing = placeholder.clone();
+            } else {
+                tasks.push(placeholder.clone());
+            }
+        }
+    }
+    tasks.sort_by_key(|task| task.id);
+    tasks
+}
+
 fn snapshot_from_session(session: &Session) -> Vec<TaskView> {
     let mut handles: Vec<(usize, ManagedTorrentHandle)> = session.with_torrents(|iter| {
         iter.map(|(id, handle)| (id, handle.clone())).collect()
@@ -474,6 +707,222 @@ fn snapshot_from_session(session: &Session) -> Vec<TaskView> {
         .into_iter()
         .map(|(_, handle)| task_view(&handle))
         .collect()
+}
+
+/// 迁移 HTTP 直链任务的文件。
+async fn migrate_http_task(
+    http: &Arc<HttpManager>,
+    info_hash: &str,
+    target_dir: &Path,
+) -> Result<String> {
+    let (name, destination, moved) = http.migrate_task(info_hash, target_dir).await?;
+    let target_display = destination
+        .parent()
+        .unwrap_or(target_dir)
+        .display()
+        .to_string();
+    if moved {
+        Ok(format!("已迁移“{name}”到 {target_display}"))
+    } else {
+        Ok(format!("“{name}” 已在所选位置：{target_display}"))
+    }
+}
+
+/// 迁移 BT 任务：从 librqbit 会话移除旧记录（不删文件），移动文件后以新的
+/// output_folder 重新加入会话，使 fastresume 与重启后的保存位置同步更新。
+async fn migrate_bt_task(
+    session: &Arc<Session>,
+    settings: &Arc<RwLock<Settings>>,
+    info_hash: &str,
+    target_dir: &Path,
+) -> Result<String> {
+    let target_dir = Settings::validate_download_dir(target_dir)?;
+    let handle = find_handle(session, info_hash)
+        .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+    let view = task_view(&handle);
+    if !view.finished {
+        bail!("仅支持迁移已下载完成的任务");
+    }
+    let old_output_folder = handle.output_folder().to_path_buf();
+    let torrent_bytes = handle
+        .with_metadata(|meta| meta.torrent_bytes.clone())
+        .map_err(|_| anyhow!("无法读取种子元数据"))?;
+    let trackers: Vec<String> = handle
+        .shared()
+        .trackers
+        .iter()
+        .map(|url| url.to_string())
+        .filter(|url| {
+            url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("udp://")
+        })
+        .collect();
+    let name = view.name.clone();
+
+    let (source, destination, new_output_folder) = if view.is_multi_file {
+        let folder_name = old_output_folder
+            .file_name()
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("无法确定任务保存目录"))?;
+        let old_parent = old_output_folder
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if same_dir(&old_parent, &target_dir) {
+            return Ok(format!("“{name}” 已在所选位置：{}", old_parent.display()));
+        }
+        let destination = target_dir.join(&folder_name);
+        if destination.exists() {
+            bail!("目标位置已存在同名文件夹：{}", destination.display());
+        }
+        (
+            old_output_folder.clone(),
+            destination.clone(),
+            destination,
+        )
+    } else {
+        let relative_name = handle
+            .with_metadata(|meta| {
+                meta.file_infos
+                    .iter()
+                    .find(|file| !file.attrs.padding)
+                    .map(|file| file.relative_filename.clone())
+            })
+            .map_err(|_| anyhow!("无法读取种子元数据"))?
+            .ok_or_else(|| anyhow!("无法确定任务文件名"))?;
+        if same_dir(&old_output_folder, &target_dir) {
+            return Ok(format!(
+                "“{name}” 已在所选位置：{}",
+                old_output_folder.display()
+            ));
+        }
+        let source = old_output_folder.join(&relative_name);
+        let destination = target_dir.join(&relative_name);
+        if destination.exists() {
+            bail!("目标位置已存在同名文件：{}", destination.display());
+        }
+        (source, destination, target_dir.clone())
+    };
+    if !source.exists() {
+        bail!("本地文件不存在或已被移动：{}", source.display());
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
+    }
+
+    // 先停止并移除旧会话记录（不删除磁盘文件），释放文件句柄后再移动。
+    session
+        .delete(TorrentIdOrHash::Id(handle.id()), false)
+        .await
+        .map_err(|err| anyhow!("移除旧任务记录失败：{err:#}"))?;
+
+    let source_owned = source.clone();
+    let dest_owned = destination.clone();
+    let move_result = tokio::task::spawn_blocking(move || {
+        move_path_blocking(&source_owned, &dest_owned)
+    })
+    .await
+    .map_err(|err| anyhow!("迁移线程异常：{err}"))?;
+    if let Err(err) = move_result {
+        // 文件没有成功移动：以原位置恢复任务记录，避免界面上的任务消失。
+        let _ = readd_torrent(
+            session,
+            settings,
+            &torrent_bytes,
+            &old_output_folder,
+            &trackers,
+        )
+        .await;
+        return Err(err);
+    }
+
+    match readd_torrent(
+        session,
+        settings,
+        &torrent_bytes,
+        &new_output_folder,
+        &trackers,
+    )
+    .await
+    {
+        Ok(new_handle) => {
+            spawn_completion_watcher(session.clone(), settings.clone(), new_handle);
+            Ok(format!("已迁移“{name}”到 {}", target_dir.display()))
+        }
+        Err(err) => {
+            // 新位置恢复失败：把文件搬回原处，并重新以旧位置加入会话。
+            let source_back = destination.clone();
+            let dest_back = source.clone();
+            let rollback_move = tokio::task::spawn_blocking(move || {
+                move_path_blocking(&source_back, &dest_back)
+            })
+            .await;
+            let restore_result = readd_torrent(
+                session,
+                settings,
+                &torrent_bytes,
+                &old_output_folder,
+                &trackers,
+            )
+            .await;
+            match (rollback_move, restore_result) {
+                (Ok(Ok(())), Ok(_)) => {
+                    Err(anyhow!("更新任务位置失败，已恢复原位置：{err:#}"))
+                }
+                _ => Err(anyhow!(
+                    "更新任务位置失败，且恢复原位置未完全成功，请检查文件：{err:#}"
+                )),
+            }
+        }
+    }
+}
+
+async fn readd_torrent(
+    session: &Arc<Session>,
+    settings: &Arc<RwLock<Settings>>,
+    torrent_bytes: &[u8],
+    output_folder: &Path,
+    trackers: &[String],
+) -> Result<ManagedTorrentHandle> {
+    let _ = settings;
+    fs::create_dir_all(output_folder)
+        .with_context(|| format!("无法创建目录 {}", output_folder.display()))?;
+    let options = AddTorrentOptions {
+        paused: false,
+        overwrite: true,
+        output_folder: Some(path_to_string(output_folder)?),
+        trackers: if trackers.is_empty() {
+            None
+        } else {
+            Some(trackers.to_vec())
+        },
+        ..Default::default()
+    };
+    let response = tokio::time::timeout(
+        ADD_TIMEOUT,
+        session.add_torrent(
+            AddTorrent::from_bytes(Bytes::copy_from_slice(torrent_bytes)),
+            Some(options),
+        ),
+    )
+    .await
+    .map_err(|_| anyhow!("恢复任务超时，请稍后重试"))?
+    .map_err(|err| anyhow!("恢复任务失败：{err:#}"))?;
+    match response {
+        AddTorrentResponse::Added(_, handle) | AddTorrentResponse::AlreadyManaged(_, handle) => {
+            Ok(handle)
+        }
+        AddTorrentResponse::ListOnly(_) => bail!("意外的仅解析结果，任务未恢复"),
+    }
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
 }
 
 async fn open_session(
@@ -903,7 +1352,9 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
     let info_hash = handle.info_hash().as_string();
 
     let mut files = Vec::new();
+    let mut is_multi_file = false;
     let _ = handle.with_metadata(|meta| {
+        is_multi_file = meta.file_infos.len() > 1;
         for (idx, file) in meta.file_infos.iter().enumerate() {
             let have = stats
                 .file_progress
@@ -991,6 +1442,8 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
         info_hash,
         name,
         status,
+        kind: TaskKind::Torrent,
+        url: String::new(),
         total_bytes,
         progress_bytes,
         progress,
@@ -1000,6 +1453,7 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
         peers_live,
         peers_seen,
         eta_secs,
+        is_multi_file,
         content_path,
         files: Arc::new(files),
         trackers,
@@ -1007,6 +1461,7 @@ fn task_view(handle: &ManagedTorrentHandle) -> TaskView {
         finished,
         seeding,
         has_metadata,
+        migrating: false,
     }
 }
 
@@ -1082,7 +1537,10 @@ fn path_to_string(path: &Path) -> Result<String> {
 mod tests {
     use super::*;
     use librqbit::{CreateTorrentOptions, ListenerOptions};
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::{
+        io::{Read, Write},
+        time::{Instant, SystemTime, UNIX_EPOCH},
+    };
 
     struct TestDir {
         path: PathBuf,
@@ -1202,6 +1660,162 @@ mod tests {
         let content = root.join("downloads").join("sample-release");
         assert_eq!(fs::read(content.join("hello.txt")).unwrap(), seed.big);
         assert_eq!(fs::read(content.join("sub").join("notes.txt")).unwrap(), seed.small);
+    }
+
+    /// 测试用 HTTP 文件服务器：支持 HEAD、GET、Range 续传，可选择让第一次 GET 中途断开。
+    struct TestHttpServer {
+        addr: SocketAddr,
+        filename: String,
+        cut_first_get: Arc<AtomicBool>,
+        stop: Arc<AtomicBool>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl TestHttpServer {
+        fn start(payload: Vec<u8>, filename: &str, cut_first_get: bool) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let payload = Arc::new(payload);
+            let stop = Arc::new(AtomicBool::new(false));
+            let cut = Arc::new(AtomicBool::new(cut_first_get));
+            let filename = filename.to_string();
+            let thread_payload = payload.clone();
+            let thread_stop = stop.clone();
+            let thread_cut = cut.clone();
+            let thread_name = filename.clone();
+            let join = std::thread::spawn(move || {
+                while !thread_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            let mut buf = [0u8; 8192];
+                            let n = stream.read(&mut buf).unwrap_or(0);
+                            let request = String::from_utf8_lossy(&buf[..n]);
+                            let mut lines = request.lines();
+                            let first = lines.next().unwrap_or("");
+                            let mut range_start: Option<usize> = None;
+                            for line in lines {
+                                if let Some((name, value)) = line.split_once(':') {
+                                    if name.trim().eq_ignore_ascii_case("range") {
+                                        if let Some(rest) = value.trim().strip_prefix("bytes=") {
+                                            range_start = rest
+                                                .split('-')
+                                                .next()
+                                                .and_then(|s| s.parse::<usize>().ok());
+                                        }
+                                    }
+                                }
+                            }
+                            let head = first.starts_with("HEAD ");
+                            let get = first.starts_with("GET ");
+                            if !head && !get {
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            }
+                            let total = thread_payload.len();
+                            let start = range_start.unwrap_or(0).min(total);
+                            let partial = range_start.is_some() && start > 0;
+                            let status = if partial { "206 Partial Content" } else { "200 OK" };
+                            let mut header = format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{thread_name}\"\r\nAccept-Ranges: bytes\r\nConnection: close\r\n",
+                                total - start
+                            );
+                            if partial {
+                                header.push_str(&format!(
+                                    "Content-Range: bytes {start}-{}/{total}\r\n",
+                                    total.saturating_sub(1)
+                                ));
+                            }
+                            header.push_str("\r\n");
+                            let _ = stream.write_all(header.as_bytes());
+                            if get && start < total {
+                                let body = &thread_payload[start..];
+                                if !partial && thread_cut.swap(false, Ordering::SeqCst) {
+                                    let cut_len = (body.len() / 2).max(1);
+                                    let _ = stream.write_all(&body[..cut_len]);
+                                } else {
+                                    let _ = stream.write_all(body);
+                                }
+                                let _ = stream.flush();
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                addr,
+                filename,
+                cut_first_get: cut,
+                stop,
+                join: Some(join),
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}/{}", self.addr, self.filename)
+        }
+    }
+
+    impl Drop for TestHttpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+            let _ = &self.cut_first_get;
+        }
+    }
+
+    fn wait_for_notice(engine: &mut Engine, seconds: u64, needle: &str) -> String {
+        let started = Instant::now();
+        loop {
+            for event in engine.drain_events() {
+                if let EngineEvent::Notice { message } = event {
+                    if message.contains(needle) {
+                        return message;
+                    }
+                }
+            }
+            if started.elapsed() > Duration::from_secs(seconds) {
+                panic!("等待提示事件超时：{needle}");
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn wait_for_action_failed(engine: &mut Engine, seconds: u64, action: &str) -> String {
+        let started = Instant::now();
+        loop {
+            for event in engine.drain_events() {
+                if let EngineEvent::ActionFailed {
+                    action: failed_action,
+                    message,
+                } = event
+                {
+                    if failed_action == action {
+                        return message;
+                    }
+                }
+            }
+            if started.elapsed() > Duration::from_secs(seconds) {
+                panic!("等待失败事件超时：{action}");
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn http_test_payload(len: usize) -> Vec<u8> {
+        (0..len)
+            .map(|i: usize| ((i * 17 + i / 97) % 251) as u8)
+            .collect()
     }
 
     #[test]
@@ -1442,5 +2056,273 @@ mod tests {
         next.listen_port = 59999;
         let outcome = engine.apply_settings(next).unwrap();
         assert!(outcome.restart_required);
+    }
+
+    #[test]
+    fn bt_migration_moves_files_and_updates_location() {
+        let dir = TestDir::new("bt-migrate");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let mut engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_magnet(
+                &engine.session,
+                &engine.settings,
+                &seed.magnet,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.handle.info_hash().as_string();
+        wait_for(&engine, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        assert_downloaded(&dir.path, &seed);
+
+        let old_root = dir.path.join("downloads").join("sample-release");
+        let new_dir = dir.path.join("moved-downloads");
+
+        // 目标位置已有同名文件夹：迁移应失败并保留原位置数据。
+        fs::create_dir_all(new_dir.join("sample-release")).unwrap();
+        let conflict_file = new_dir.join("sample-release").join("keep.txt");
+        fs::write(&conflict_file, b"existing").unwrap();
+        engine.migrate_task(hash.clone(), new_dir.clone());
+        let message = wait_for_action_failed(&mut engine, 10, "迁移位置");
+        assert!(
+            message.contains("同名文件夹") || message.contains("已存在"),
+            "{message}"
+        );
+        assert!(old_root.join("hello.txt").is_file());
+        assert_eq!(fs::read(&conflict_file).unwrap(), b"existing");
+        let snapshot = engine.snapshot();
+        let task = snapshot.iter().find(|t| t.info_hash == hash).unwrap();
+        assert!(!task.migrating);
+        assert_eq!(task.content_path, old_root);
+        assert!(task.status.is_completed());
+
+        // 清理冲突后重新迁移成功。
+        fs::remove_dir_all(new_dir.join("sample-release")).unwrap();
+        engine.migrate_task(hash.clone(), new_dir.clone());
+        let notice = wait_for_notice(&mut engine, 15, "已迁移");
+        assert!(notice.contains("sample-release"), "{notice}");
+        let moved_root = new_dir.join("sample-release");
+        wait_for(&engine, 30, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && t.status.is_completed()
+                    && t.content_path == moved_root
+                    && !t.migrating
+            })
+        });
+        assert_eq!(
+            fs::read(moved_root.join("hello.txt")).unwrap(),
+            seed.big
+        );
+        assert_eq!(
+            fs::read(moved_root.join("sub").join("notes.txt")).unwrap(),
+            seed.small
+        );
+        assert!(!old_root.exists());
+        let handle = find_handle(&engine.session, &hash).expect("迁移后任务句柄应存在");
+        assert_eq!(handle.output_folder(), moved_root.as_path());
+
+        wait_for(&engine, 10, |_| {
+            find_handle(&engine.session, &hash)
+                .map(|handle| handle.is_paused())
+                .unwrap_or(false)
+        });
+        drop(engine);
+
+        // 重启后仍保持新的保存位置。
+        let engine2 = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        wait_for(&engine2, 30, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && t.status.is_completed()
+                    && t.content_path == moved_root
+            })
+        });
+        assert_eq!(
+            fs::read(moved_root.join("hello.txt")).unwrap(),
+            seed.big
+        );
+        engine2
+            .runtime()
+            .block_on(delete_task_inner(&engine2.session, &hash, true))
+            .unwrap();
+        drop(engine2);
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
+    fn http_download_pause_migrate_and_delete_end_to_end() {
+        let dir = TestDir::new("http-e2e");
+        let payload = http_test_payload(400 * 1024);
+        let server = TestHttpServer::start(payload.clone(), "http-test-file.bin", false);
+        let mut settings = test_settings(&dir.path);
+        settings.download_limit_kib = 128;
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let url = server.url();
+        let target = engine.download_dir();
+        engine.add_http(url.clone(), target.clone(), true);
+
+        let snapshot = wait_for(&engine, 10, |tasks| {
+            tasks.len() == 1 && tasks[0].status.is_paused()
+        });
+        let task = snapshot[0].clone();
+        assert_eq!(task.kind, TaskKind::Http);
+        assert_eq!(task.name, "http-test-file.bin");
+        assert_eq!(task.url, url);
+        assert_eq!(task.total_bytes, payload.len() as u64);
+        let hash = task.info_hash.clone();
+        let file_path = target.join("http-test-file.bin");
+        assert!(!file_path.exists(), "暂停添加时不应创建文件");
+
+        // 开始下载，等到已有部分数据后暂停。
+        engine.resume_task(hash.clone());
+        wait_for(&engine, 10, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && matches!(t.status, TaskStatus::Downloading)
+                    && t.progress_bytes > 0
+            })
+        });
+        engine.pause_task(hash.clone());
+        let paused = wait_for(&engine, 10, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_paused())
+        });
+        let paused_task = paused.iter().find(|t| t.info_hash == hash).unwrap();
+        let paused_bytes = paused_task.progress_bytes;
+        assert!(
+            paused_bytes > 0 && paused_bytes < payload.len() as u64,
+            "暂停时应处于半途：{paused_bytes}"
+        );
+        assert_eq!(
+            fs::metadata(&file_path).unwrap().len(),
+            paused_bytes,
+            "暂停后文件长度应与进度一致"
+        );
+
+        // 取消限速后继续下载，应通过 Range 从断点续传完成。
+        let mut next = engine.settings();
+        next.download_limit_kib = 0;
+        engine.apply_settings(next).unwrap();
+        engine.resume_task(hash.clone());
+        wait_for(&engine, 20, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && t.status.is_completed()
+                    && t.progress_bytes == payload.len() as u64
+            })
+        });
+        assert_eq!(fs::read(&file_path).unwrap(), payload);
+        let _ = wait_for_notice(&mut engine, 5, "下载完成");
+
+        // 迁移目标存在同名文件：应失败且不覆盖、不移动。
+        let new_dir = dir.path.join("http-moved");
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(new_dir.join("http-test-file.bin"), b"occupied").unwrap();
+        engine.migrate_task(hash.clone(), new_dir.clone());
+        let message = wait_for_action_failed(&mut engine, 10, "迁移位置");
+        assert!(message.contains("同名文件"), "{message}");
+        assert_eq!(fs::read(&file_path).unwrap(), payload);
+        assert_eq!(
+            fs::read(new_dir.join("http-test-file.bin")).unwrap(),
+            b"occupied"
+        );
+        let snapshot = engine.snapshot();
+        let task = snapshot.iter().find(|t| t.info_hash == hash).unwrap();
+        assert!(!task.migrating);
+        assert_eq!(task.content_path, file_path);
+
+        // 清理冲突后迁移成功。
+        fs::remove_file(new_dir.join("http-test-file.bin")).unwrap();
+        engine.migrate_task(hash.clone(), new_dir.clone());
+        let _ = wait_for_notice(&mut engine, 10, "已迁移");
+        let moved_path = new_dir.join("http-test-file.bin");
+        wait_for(&engine, 10, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && t.content_path == moved_path
+                    && !t.migrating
+                    && t.status.is_completed()
+            })
+        });
+        assert!(!file_path.exists());
+        assert_eq!(fs::read(&moved_path).unwrap(), payload);
+        drop(engine);
+
+        // 重启后 HTTP 记录的迁移位置仍然保留。
+        let mut engine2 = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        wait_for(&engine2, 10, |tasks| {
+            tasks.len() == 1
+                && tasks[0].info_hash == hash
+                && tasks[0].content_path == moved_path
+                && tasks[0].status.is_completed()
+        });
+
+        // 删除任务并同时删除文件。
+        engine2.delete_task(hash.clone(), true);
+        let started = Instant::now();
+        let mut deleted = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            for event in engine2.drain_events() {
+                if let EngineEvent::TaskDeleted { info_hash } = event {
+                    if info_hash == hash {
+                        deleted = true;
+                    }
+                }
+            }
+            if deleted && engine2.snapshot().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(deleted, "应收到任务删除事件");
+        assert!(engine2.snapshot().is_empty());
+        assert!(!moved_path.exists(), "删除任务并勾选删除文件后文件应移除");
+    }
+
+    #[test]
+    fn http_resume_after_connection_drop() {
+        let dir = TestDir::new("http-resume");
+        let payload = http_test_payload(300 * 1024);
+        let server = TestHttpServer::start(payload.clone(), "resume-test.bin", true);
+        let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        engine.add_http(server.url(), engine.download_dir(), false);
+
+        let snapshot = wait_for(&engine, 15, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.kind == TaskKind::Http && matches!(t.status, TaskStatus::Error(_)))
+        });
+        let task = snapshot
+            .iter()
+            .find(|t| t.kind == TaskKind::Http)
+            .unwrap();
+        assert!(
+            task.progress_bytes > 0 && task.progress_bytes < payload.len() as u64,
+            "首次连接应在中途断开：进度 {} / {}",
+            task.progress_bytes,
+            payload.len()
+        );
+        let hash = task.info_hash.clone();
+
+        engine.resume_task(hash.clone());
+        wait_for(&engine, 20, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && t.status.is_completed()
+                    && t.progress_bytes == payload.len() as u64
+            })
+        });
+        let file_path = engine.download_dir().join("resume-test.bin");
+        assert_eq!(fs::read(&file_path).unwrap(), payload);
     }
 }

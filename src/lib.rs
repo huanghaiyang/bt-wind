@@ -2,5 +2,7 @@ pub mod engine;
 pub mod settings;
 pub mod util;
 
-pub use engine::{Engine, EngineEvent, SettingsOutcome, TaskStatus, TaskView};
+mod http;
+
+pub use engine::{Engine, EngineEvent, SettingsOutcome, TaskKind, TaskStatus, TaskView};
 pub use settings::{APP_NAME, APP_VERSION, Settings};

@@ -1,11 +1,16 @@
 use std::{
     fs,
+    io::{Read, Write},
+    net::TcpListener,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
-use bt_wind::{Engine, Settings};
+use bt_wind::{Engine, Settings, TaskKind};
 use eframe::egui::{
     Context, DroppedFile, DroppedFileHandle, Event, Key, Modifiers, PointerButton, Pos2, RawInput,
     Rect, vec2,
@@ -252,19 +257,19 @@ fn shortcuts_open_and_close_dialogs() {
 fn quick_add_validates_input_and_enter_submits() {
     let mut h = Harness::new("quick-add");
 
-    // 点击输入框获得焦点后直接输入并回车。
+    // 点击输入框获得焦点后输入非法链接并回车。
     h.click(600.0, 129.0);
-    h.type_text("https://example.com/a.torrent");
+    h.type_text("not-a-valid-link");
     h.press_key(Key::Enter);
     h.idle_frames(2);
-    let toast = h.app.toast.as_ref().expect("输入网页链接应给出提示");
+    let toast = h.app.toast.as_ref().expect("非法链接应给出提示");
     assert!(
-        toast.message.contains("暂不支持网页种子链接"),
+        toast.message.contains("链接格式不正确"),
         "unexpected toast: {}",
         toast.message
     );
     assert!(h.app.pending_labels.is_empty());
-    assert_eq!(h.app.quick_add, "https://example.com/a.torrent");
+    assert_eq!(h.app.quick_add, "not-a-valid-link");
 
     // 清空后点击“解析下载”按钮：空内容提示。
     h.app.quick_add.clear();
@@ -274,7 +279,7 @@ fn quick_add_validates_input_and_enter_submits() {
         h.app
             .toast
             .as_ref()
-            .is_some_and(|t| t.message.contains("请先粘贴磁力链接")),
+            .is_some_and(|t| t.message.contains("请先粘贴")),
         "空输入点击解析应提示先粘贴链接"
     );
 
@@ -397,18 +402,18 @@ fn add_dialog_validates_magnet_and_accepts_dropped_torrent() {
     // Ctrl+N 打开弹窗，磁力输入框自动获得焦点。
     h.shortcut(Key::N, Modifiers::COMMAND);
     assert!(h.app.add_dialog.is_some());
-    h.type_text("https://example.com/not-a-magnet");
+    h.type_text("not-a-valid-link");
 
     // 点击“开始下载”：校验失败，错误显示在弹窗内而不是 toast。
     h.click(870.0, 620.0);
     let dialog = h.app.add_dialog.as_ref().expect("校验失败时弹窗应保持打开");
-    assert_eq!(dialog.magnet_text, "https://example.com/not-a-magnet");
+    assert_eq!(dialog.magnet_text, "not-a-valid-link");
     assert!(
         dialog
             .error
             .as_deref()
-            .is_some_and(|e| e.contains("请输入以 magnet: 开头")),
-        "磁力链接格式错误应显示在弹窗内"
+            .is_some_and(|e| e.contains("HTTP/HTTPS")),
+        "链接格式错误应显示在弹窗内"
     );
     assert!(h.app.pending_labels.is_empty());
     assert!(h.app.toast.is_none());
@@ -591,6 +596,8 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         "search_empty",
         "drop_overlay",
         "magnet_empty",
+        "http",
+        "migrate",
     ];
     for scenario in scenarios {
         // 重置界面状态，避免上一个场景残留。
@@ -602,6 +609,7 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         h.app.selected_hash = None;
         h.app.add_dialog = None;
         h.app.delete_dialog = None;
+        h.app.migrate_dialog = None;
         h.app.toast = None;
         h.app.pending_labels.clear();
         h.app.tasks.clear();
@@ -621,6 +629,141 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
     h.app.selected_hash = None;
     h.app.add_dialog = None;
     h.app.delete_dialog = None;
+    h.app.migrate_dialog = None;
     h.screen = Rect::from_min_size(Pos2::ZERO, vec2(1060.0, 680.0));
     h.idle_frames(3);
+}
+
+/// 测试用极简 HTTP 文件服务器：支持 HEAD 与 GET，返回固定文件名与内容。
+struct FileServer {
+    url: String,
+    stop: Arc<AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl FileServer {
+    fn start(payload: Vec<u8>, filename: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test server");
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let filename = filename.to_string();
+        let header_name = filename.clone();
+        let join = std::thread::spawn(move || {
+            while !stop_thread.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        let request = String::from_utf8_lossy(&buf[..n]);
+                        let first = request.lines().next().unwrap_or("");
+                        let is_head = first.starts_with("HEAD ");
+                        let is_get = first.starts_with("GET ");
+                        let status = if is_head || is_get {
+                            "200 OK"
+                        } else {
+                            "405 Method Not Allowed"
+                        };
+                        let header = format!(
+                            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{header_name}\"\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                            payload.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        if is_get {
+                            let _ = stream.write_all(&payload);
+                        }
+                        let _ = stream.flush();
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        Self {
+            url: format!("http://{addr}/{filename}"),
+            stop,
+            join: Some(join),
+        }
+    }
+}
+
+impl Drop for FileServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+#[test]
+fn http_link_downloads_and_migrates_via_ui() {
+    let mut h = Harness::new("ui-http-migrate");
+    let payload: Vec<u8> = (0..200_000usize).map(|i| (i % 251) as u8).collect();
+    let server = FileServer::start(payload.clone(), "ui-http-test.bin");
+
+    // 快捷栏粘贴 HTTP 直链并回车。
+    h.click(600.0, 129.0);
+    h.type_text(&server.url);
+    h.press_key(Key::Enter);
+    h.wait_for(Duration::from_secs(15), "HTTP 直链应下载完成", |app| {
+        app.tasks.len() == 1
+            && app.pending_labels.is_empty()
+            && app.tasks[0].status.is_completed()
+    });
+    let task = h.app.tasks[0].clone();
+    assert_eq!(task.kind, TaskKind::Http);
+    assert_eq!(task.name, "ui-http-test.bin");
+    let old_path = h.app.engine.download_dir().join("ui-http-test.bin");
+    assert_eq!(task.content_path, old_path);
+    assert_eq!(fs::read(&old_path).unwrap(), payload, "下载文件内容应一致");
+    h.wait_for(Duration::from_secs(8), "下载完成应有提示", |app| {
+        app.toast
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains("下载完成"))
+    });
+
+    // 打开详情面板，点击保存位置卡片中的「迁移位置」。
+    h.idle_frames(2);
+    h.click(650.0, 382.0);
+    assert_eq!(h.app.selected_hash.as_deref(), Some(task.info_hash.as_str()));
+    h.idle_frames(2);
+    h.click(1178.0, 415.0);
+    assert!(
+        h.app.migrate_dialog.is_some(),
+        "点击「迁移位置」应打开迁移弹窗"
+    );
+    h.idle_frames(2);
+    h.press_key(Key::Escape);
+    assert!(h.app.migrate_dialog.is_none(), "Esc 应关闭迁移弹窗");
+
+    // 再次打开弹窗，指定新目录并点击「开始迁移」。
+    h.click(1178.0, 415.0);
+    assert!(h.app.migrate_dialog.is_some());
+    let new_dir = h.app.engine.data_dir().join("migrated");
+    h.app.migrate_dialog.as_mut().unwrap().target_dir = new_dir.to_string_lossy().to_string();
+    h.idle_frames(2);
+    h.click(860.0, 527.0);
+    assert!(h.app.migrate_dialog.is_none(), "确认后迁移弹窗应关闭");
+    let new_path = new_dir.join("ui-http-test.bin");
+    h.wait_for(Duration::from_secs(15), "HTTP 任务应迁移到新位置", |app| {
+        app.tasks.len() == 1
+            && app.tasks[0].content_path == new_path
+            && !app.tasks[0].migrating
+            && app.tasks[0].status.is_completed()
+    });
+    assert!(!old_path.exists(), "原位置文件应已移动");
+    assert_eq!(fs::read(&new_path).unwrap(), payload);
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|toast| toast.message.contains("已迁移")),
+        "迁移成功应弹出提示，实际：{:?}",
+        h.app.toast.as_ref().map(|toast| &toast.message)
+    );
 }

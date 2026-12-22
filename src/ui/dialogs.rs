@@ -66,6 +66,16 @@ pub struct DeleteDialog {
     pub delete_files: bool,
 }
 
+pub struct MigrateDialog {
+    pub hash: String,
+    pub name: String,
+    pub source_path: PathBuf,
+    pub target_dir: String,
+    /// 设置页中保存的默认下载目录。
+    pub default_dir: PathBuf,
+    pub error: Option<String>,
+}
+
 impl BtWindApp {
     pub(crate) fn show_add_dialog(&mut self, ctx: &Context) {
         if self.add_dialog.is_none() {
@@ -111,7 +121,7 @@ impl BtWindApp {
                     icons::paint(
                         &painter,
                         Rect::from_center_size(tile.center(), vec2(21.0, 21.0)),
-                        if dialog.tab == AddTab::Magnet { Icon::Magnet } else { Icon::Upload },
+                        if dialog.tab == AddTab::Magnet { Icon::Link } else { Icon::Upload },
                         theme::PRIMARY,
                         1.9,
                     );
@@ -125,7 +135,7 @@ impl BtWindApp {
                     painter.text(
                         origin + vec2(56.0, 35.0),
                         Align2::LEFT_CENTER,
-                        "添加磁力链接或 .torrent 种子文件，干净利落开始下载",
+                        "添加下载直链、磁力链接或 .torrent 种子文件，干净利落开始下载",
                         theme::font(12.5),
                         theme::TEXT_SUB,
                     );
@@ -148,7 +158,7 @@ impl BtWindApp {
                     let tabs_rect = Rect::from_min_size(origin + vec2(0.0, 56.0), vec2(226.0, 38.0));
                     painter.rect_filled(tabs_rect, 11, Color32::from_rgb(238, 243, 250));
                     let tabs = [
-                        (AddTab::Magnet, "磁力链接", Icon::Magnet),
+                        (AddTab::Magnet, "链接 / 磁力", Icon::Link),
                         (AddTab::Torrent, "种子文件", Icon::Upload),
                     ];
                     for (index, (tab, label, icon)) in tabs.iter().enumerate() {
@@ -197,7 +207,7 @@ impl BtWindApp {
                         }
                     }
                     let helper = match dialog.tab {
-                        AddTab::Magnet => "解析磁力最长约 2 分钟，完成后自动开始下载",
+                        AddTab::Magnet => "支持 HTTP/HTTPS 直链、磁力链接与 40 位特征码",
                         AddTab::Torrent => "仅支持 .torrent 种子文件，最大 32 MB",
                     };
                     painter.text(
@@ -217,7 +227,7 @@ impl BtWindApp {
                                 ui,
                                 area_rect,
                                 &mut dialog.magnet_text,
-                                "粘贴以 magnet: 开头的磁力链接，或直接输入 40 位 BTv1 特征码…",
+                                "粘贴 HTTP/HTTPS 下载直链、magnet 磁力链接，或 40 位 BTv1 特征码…",
                                 ui.scope_id().with("add_magnet_input"),
                             );
                             if dialog.focus_magnet {
@@ -753,6 +763,253 @@ impl BtWindApp {
             self.confirm_delete_dialog();
         } else {
             self.delete_dialog = Some(dialog);
+        }
+    }
+
+    pub(crate) fn show_migrate_dialog(&mut self, ctx: &Context) {
+        if self.migrate_dialog.is_none() {
+            return;
+        }
+        if widgets::modal_scrim(ctx, "migrate_dialog").clicked() {
+            self.migrate_dialog = None;
+            return;
+        }
+
+        let mut dialog = self.migrate_dialog.take().expect("checked above");
+        let w = 560.0_f32;
+        let shown_error = dialog.error.clone();
+        let error_extra = if shown_error.is_some() { 46.0 } else { 0.0 };
+        let content_end = 208.0 + error_extra;
+        let buttons_y = content_end + 26.0;
+        let height = buttons_y + 40.0;
+        let mut close = false;
+        let mut confirm = false;
+        let mut browse_clicked = false;
+
+        egui::Area::new(Id::unique("migrate_dialog_area"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                widgets::modal_frame().show(ui, |ui| {
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+                    let origin = rect.min;
+                    let painter = ui.painter().clone();
+                    ui.interact(rect, ui.scope_id().with("migrate_dialog_blocker"), Sense::click());
+
+                    // 头部
+                    let tile = Rect::from_min_size(origin, vec2(44.0, 44.0));
+                    painter.rect_filled(tile, 12, theme::PRIMARY_SOFT);
+                    icons::paint(
+                        &painter,
+                        Rect::from_center_size(tile.center(), vec2(21.0, 21.0)),
+                        Icon::Move,
+                        theme::PRIMARY,
+                        1.9,
+                    );
+                    painter.text(
+                        origin + vec2(56.0, 11.0),
+                        Align2::LEFT_CENTER,
+                        "迁移保存位置",
+                        theme::bold_font(19.0),
+                        theme::TEXT,
+                    );
+                    let name = widgets::elide(&painter, &dialog.name, theme::font(12.5), w - 56.0 - 34.0);
+                    painter.text(
+                        origin + vec2(56.0, 34.0),
+                        Align2::LEFT_CENTER,
+                        name,
+                        theme::font(12.5),
+                        theme::TEXT_SUB,
+                    );
+                    let close_rect = Rect::from_min_size(origin + vec2(w - 32.0, 5.0), vec2(32.0, 32.0));
+                    if widgets::icon_button_at(
+                        ui,
+                        close_rect,
+                        ui.scope_id().with("migrate_dialog_close"),
+                        Icon::Close,
+                        IconButtonStyle::neutral(),
+                        "关闭（Esc）",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+
+                    // 当前保存位置
+                    let current_rect =
+                        Rect::from_min_size(origin + vec2(0.0, 62.0), vec2(w, 46.0));
+                    painter.rect_filled(current_rect, 10, theme::SURFACE_ALT);
+                    painter.rect_stroke(
+                        current_rect,
+                        10,
+                        Stroke::new(1.0, theme::BORDER),
+                        StrokeKind::Inside,
+                    );
+                    painter.text(
+                        pos2(current_rect.left() + 12.0, current_rect.center().y - 9.0),
+                        Align2::LEFT_CENTER,
+                        "当前位置",
+                        theme::font(11.5),
+                        theme::TEXT_MUTED,
+                    );
+                    let source_text = dialog.source_path.to_string_lossy().to_string();
+                    let source_elided = widgets::elide(
+                        &painter,
+                        &source_text,
+                        theme::font(12.5),
+                        w - 24.0,
+                    );
+                    painter.text(
+                        pos2(current_rect.left() + 12.0, current_rect.center().y + 8.0),
+                        Align2::LEFT_CENTER,
+                        source_elided,
+                        theme::font(12.5),
+                        theme::TEXT,
+                    );
+                    ui.interact(current_rect, ui.scope_id().with("migrate_source"), Sense::hover())
+                        .on_hover_text(source_text);
+
+                    // 目标保存位置
+                    painter.text(
+                        origin + vec2(0.0, 126.0),
+                        Align2::LEFT_CENTER,
+                        "迁移到",
+                        theme::font(12.5),
+                        theme::TEXT_SUB,
+                    );
+                    let field_y = 140.0;
+                    let field_rect =
+                        Rect::from_min_size(origin + vec2(0.0, field_y), vec2(w - 106.0, 40.0));
+                    widgets::text_input_at(
+                        ui,
+                        field_rect,
+                        &mut dialog.target_dir,
+                        "选择新的保存目录",
+                        ui.scope_id().with("migrate_target_dir"),
+                    );
+                    let browse_rect =
+                        Rect::from_min_size(origin + vec2(w - 98.0, field_y), vec2(98.0, 40.0));
+                    if widgets::button_at(
+                        ui,
+                        browse_rect,
+                        ui.scope_id().with("migrate_browse"),
+                        "浏览…",
+                        Some(Icon::Folder),
+                        ButtonKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        browse_clicked = true;
+                    }
+                    painter.text(
+                        origin + vec2(0.0, 194.0),
+                        Align2::LEFT_CENTER,
+                        "留空则使用设置中的下载目录；目标存在同名文件或文件夹时会中止，不会覆盖",
+                        theme::font(11.5),
+                        theme::TEXT_MUTED,
+                    );
+
+                    if let Some(error) = shown_error.clone() {
+                        let err_rect =
+                            Rect::from_min_size(origin + vec2(0.0, 208.0), vec2(w, 32.0));
+                        painter.rect_filled(err_rect, 9, theme::RED_SOFT);
+                        icons::paint(
+                            &painter,
+                            Rect::from_center_size(
+                                pos2(err_rect.left() + 17.0, err_rect.center().y),
+                                vec2(15.0, 15.0),
+                            ),
+                            Icon::Alert,
+                            theme::RED,
+                            1.7,
+                        );
+                        let shown = widgets::elide(&painter, &error, theme::font(12.5), w - 44.0);
+                        painter.text(
+                            pos2(err_rect.left() + 32.0, err_rect.center().y),
+                            Align2::LEFT_CENTER,
+                            shown,
+                            theme::font(12.5),
+                            theme::RED,
+                        );
+                        ui.interact(err_rect, ui.scope_id().with("migrate_error_box"), Sense::hover())
+                            .on_hover_text(error);
+                    }
+
+                    // 底部按钮
+                    painter.hline(
+                        origin.x..=(origin.x + w),
+                        origin.y + buttons_y - 14.0,
+                        Stroke::new(1.0, theme::BORDER),
+                    );
+                    let confirm_w = 120.0;
+                    let cancel_w = 86.0;
+                    let confirm_rect = Rect::from_min_size(
+                        origin + vec2(w - confirm_w, buttons_y),
+                        vec2(confirm_w, 40.0),
+                    );
+                    let cancel_rect = Rect::from_min_size(
+                        origin + vec2(w - confirm_w - 10.0 - cancel_w, buttons_y),
+                        vec2(cancel_w, 40.0),
+                    );
+                    if widgets::button_at(
+                        ui,
+                        cancel_rect,
+                        ui.scope_id().with("migrate_cancel"),
+                        "取消",
+                        None,
+                        ButtonKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                    if widgets::button_at(
+                        ui,
+                        confirm_rect,
+                        ui.scope_id().with("migrate_confirm"),
+                        "开始迁移",
+                        Some(Icon::Move),
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+
+                    if browse_clicked {
+                        let current = PathBuf::from(dialog.target_dir.trim());
+                        let mut picker = rfd::FileDialog::new().set_title("选择新的保存位置");
+                        if current.is_dir() {
+                            picker = picker.set_directory(current);
+                        } else if dialog.default_dir.is_dir() {
+                            picker = picker.set_directory(&dialog.default_dir);
+                        } else if let Some(parent) = dialog.source_path.parent() {
+                            if parent.is_dir() {
+                                picker = picker.set_directory(parent);
+                            }
+                        }
+                        if let Some(folder) = picker.pick_folder() {
+                            dialog.target_dir = folder.to_string_lossy().to_string();
+                            dialog.error = None;
+                        }
+                    }
+                });
+            });
+
+        if dialog.error != shown_error {
+            ctx.request_repaint();
+        }
+        if close {
+            self.migrate_dialog = None;
+        } else if confirm {
+            self.migrate_dialog = Some(dialog);
+            self.confirm_migrate_dialog();
+        } else {
+            self.migrate_dialog = Some(dialog);
         }
     }
 }

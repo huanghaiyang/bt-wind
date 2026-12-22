@@ -8,7 +8,7 @@ use std::{
 use bt_wind::{Engine, EngineEvent, TaskView};
 
 use super::{
-    dialogs::{AddDialog, AddTab, DeleteDialog},
+    dialogs::{AddDialog, AddTab, DeleteDialog, MigrateDialog},
     settings::SettingsForm,
     theme,
 };
@@ -69,6 +69,7 @@ pub struct BtWindApp {
     pub(crate) selected_hash: Option<String>,
     pub(crate) add_dialog: Option<AddDialog>,
     pub(crate) delete_dialog: Option<DeleteDialog>,
+    pub(crate) migrate_dialog: Option<MigrateDialog>,
     pub(crate) settings_form: SettingsForm,
     pub(crate) pending_labels: Vec<String>,
     pub(crate) toast: Option<Toast>,
@@ -108,6 +109,7 @@ impl BtWindApp {
             selected_hash: None,
             add_dialog: None,
             delete_dialog: None,
+            migrate_dialog: None,
             pending_labels: Vec::new(),
             toast: None,
             last_refresh: Instant::now(),
@@ -208,6 +210,11 @@ impl BtWindApp {
                     self.delete_dialog = None;
                 }
             }
+            if let Some(target) = self.migrate_dialog.as_ref() {
+                if !self.tasks.iter().any(|t| t.info_hash == target.hash) {
+                    self.migrate_dialog = None;
+                }
+            }
         }
     }
 
@@ -248,7 +255,16 @@ impl BtWindApp {
                     self.toast(format!("{action}失败：{message}"), ToastKind::Error);
                 }
                 EngineEvent::Notice { message } => {
-                    self.toast(message, ToastKind::Info);
+                    let kind = if message.starts_with("下载完成")
+                        || message.starts_with("已迁移")
+                        || message.contains("已在所选位置")
+                    {
+                        ToastKind::Success
+                    } else {
+                        ToastKind::Info
+                    };
+                    self.toast(message, kind);
+                    self.force_refresh = true;
                 }
             }
         }
@@ -285,23 +301,20 @@ impl BtWindApp {
     pub(crate) fn submit_quick_add(&mut self) {
         let text = self.quick_add.trim().to_string();
         if text.is_empty() {
-            self.toast("请先粘贴磁力链接或输入 40 位特征码", ToastKind::Info);
+            self.toast(
+                "请先粘贴下载直链、磁力链接或输入 40 位特征码",
+                ToastKind::Info,
+            );
             return;
         }
+        let is_http = is_http_link(&text);
         let is_magnet = text.starts_with("magnet:")
             || (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()));
-        if !is_magnet {
-            if text.starts_with("http://") || text.starts_with("https://") {
-                self.toast(
-                    "暂不支持网页种子链接，请下载 .torrent 文件后打开或拖入窗口",
-                    ToastKind::Info,
-                );
-            } else {
-                self.toast(
-                    "链接格式不正确：请输入 magnet 磁力链接或 40 位 BTv1 特征码",
-                    ToastKind::Error,
-                );
-            }
+        if !is_http && !is_magnet {
+            self.toast(
+                "链接格式不正确：请输入 HTTP/HTTPS 下载直链、magnet 磁力链接或 40 位 BTv1 特征码",
+                ToastKind::Error,
+            );
             return;
         }
 
@@ -312,9 +325,14 @@ impl BtWindApp {
         }
 
         self.quick_add.clear();
-        self.pending_labels.push("正在解析磁力链接".to_string());
         self.page = Page::All;
-        self.engine.add_magnet(text, target, false);
+        if is_http {
+            self.pending_labels.push("正在获取下载信息".to_string());
+            self.engine.add_http(text, target, false);
+        } else {
+            self.pending_labels.push("正在解析磁力链接".to_string());
+            self.engine.add_magnet(text, target, false);
+        }
         self.force_refresh = true;
     }
 
@@ -381,23 +399,32 @@ impl BtWindApp {
             AddTab::Magnet => {
                 let text = dialog.magnet_text.trim().to_string();
                 if text.is_empty() {
-                    dialog.error = Some("请粘贴磁力链接或输入 40 位特征码".to_string());
+                    dialog.error = Some("请粘贴下载直链、磁力链接或输入 40 位特征码".to_string());
                     self.add_dialog = Some(dialog);
                     return;
                 }
-                let looks_valid = text.starts_with("magnet:")
+                let is_http = is_http_link(&text);
+                let is_magnet = text.starts_with("magnet:")
                     || (text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit()));
-                if !looks_valid {
-                    dialog.error =
-                        Some("请输入以 magnet: 开头的磁力链接，或 40 位 BTv1 特征码".to_string());
+                if !is_http && !is_magnet {
+                    dialog.error = Some(
+                        "请输入 HTTP/HTTPS 下载链接、magnet 磁力链接或 40 位 BTv1 特征码"
+                            .to_string(),
+                    );
                     self.add_dialog = Some(dialog);
                     return;
                 }
-                self.pending_labels
-                    .push("正在解析磁力链接".to_string());
                 self.page = Page::All;
-                self.engine
-                    .add_magnet(text, target_dir, !dialog.start_now);
+                if is_http {
+                    self.pending_labels.push("正在获取下载信息".to_string());
+                    self.engine
+                        .add_http(text, target_dir, !dialog.start_now);
+                } else {
+                    self.pending_labels
+                        .push("正在解析磁力链接".to_string());
+                    self.engine
+                        .add_magnet(text, target_dir, !dialog.start_now);
+                }
             }
             AddTab::Torrent => {
                 let Some(bytes) = dialog.torrent_bytes.take() else {
@@ -432,7 +459,43 @@ impl BtWindApp {
         self.engine.delete_task(dialog.hash, dialog.delete_files);
     }
 
+    pub(crate) fn open_migrate_dialog(&mut self, task: &TaskView) {
+        let default_dir = self.engine.download_dir();
+        self.migrate_dialog = Some(MigrateDialog {
+            hash: task.info_hash.clone(),
+            name: task.name.clone(),
+            source_path: task.content_path.clone(),
+            target_dir: default_dir.to_string_lossy().to_string(),
+            default_dir,
+            error: None,
+        });
+    }
+
+    pub(crate) fn confirm_migrate_dialog(&mut self) {
+        let Some(mut dialog) = self.migrate_dialog.take() else {
+            return;
+        };
+        let target_raw = dialog.target_dir.trim().to_string();
+        let target_dir = if target_raw.is_empty() {
+            dialog.default_dir.clone()
+        } else {
+            PathBuf::from(&target_raw)
+        };
+        if let Err(err) = bt_wind::Settings::validate_download_dir(&target_dir) {
+            dialog.error = Some(format!("{err:#}"));
+            self.migrate_dialog = Some(dialog);
+            return;
+        }
+        self.engine.migrate_task(dialog.hash, target_dir);
+        self.force_refresh = true;
+        self.toast("已开始迁移位置，请稍候…", ToastKind::Info);
+    }
+
     pub(crate) fn open_task_folder(&mut self, task: &TaskView) {
+        if task.migrating {
+            self.toast("正在迁移位置，请稍候…", ToastKind::Info);
+            return;
+        }
         let target = if task.content_path.exists() {
             task.content_path.clone()
         } else {
@@ -447,7 +510,11 @@ impl BtWindApp {
             }
             chosen.unwrap_or_else(|| self.engine.download_dir())
         };
-        open_in_file_manager(&target);
+        if target.is_file() {
+            reveal_in_file_manager(&target);
+        } else {
+            open_in_file_manager(&target);
+        }
     }
 
     pub(crate) fn handle_shortcuts(&mut self, ctx: &Context) {
@@ -457,7 +524,11 @@ impl BtWindApp {
                 i.key_pressed(Key::Escape),
             )
         });
-        if new_task && self.add_dialog.is_none() && self.delete_dialog.is_none() {
+        if new_task
+            && self.add_dialog.is_none()
+            && self.delete_dialog.is_none()
+            && self.migrate_dialog.is_none()
+        {
             self.open_add_dialog(None);
         }
         if escape {
@@ -465,6 +536,8 @@ impl BtWindApp {
                 self.add_dialog = None;
             } else if self.delete_dialog.is_some() {
                 self.delete_dialog = None;
+            } else if self.migrate_dialog.is_some() {
+                self.migrate_dialog = None;
             } else if self.selected_hash.is_some() {
                 self.selected_hash = None;
             } else if self.page == Page::Settings {
@@ -475,7 +548,7 @@ impl BtWindApp {
 
     fn handle_dropped_files(&mut self, ctx: &Context) {
         let dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
-        if dropped.is_empty() || self.delete_dialog.is_some() {
+        if dropped.is_empty() || self.delete_dialog.is_some() || self.migrate_dialog.is_some() {
             return;
         }
         for file in dropped {
@@ -501,7 +574,7 @@ impl BtWindApp {
             }
         } else {
             self.toast(
-                "仅支持拖入 .torrent 种子文件；磁力链接请粘贴到输入框",
+                "仅支持拖入 .torrent 种子文件；下载直链或磁力链接请粘贴到输入框",
                 ToastKind::Info,
             );
         }
@@ -642,7 +715,7 @@ impl BtWindApp {
                     super::widgets::ButtonKind::Primary,
                     true,
                 )
-                .on_hover_text("添加磁力链接或 .torrent 文件（Ctrl+N）")
+                .on_hover_text("添加下载直链、磁力链接或 .torrent 文件（Ctrl+N）")
                 .clicked();
                 if clicked {
                     self.open_add_dialog(None);
@@ -759,11 +832,14 @@ impl BtWindApp {
 
         self.show_add_dialog(&ctx);
         self.show_delete_dialog(&ctx);
+        self.show_migrate_dialog(&ctx);
         self.show_toast(&ctx);
         self.show_drop_overlay(&ctx);
 
-        // 有任务在下载或后台解析时提高刷新率，让进度高光与旋转图标更顺滑。
-        let busy = self.active_count() > 0 || !self.pending_labels.is_empty();
+        // 有任务在下载、迁移或后台解析时提高刷新率，让进度高光与旋转图标更顺滑。
+        let busy = self.active_count() > 0
+            || !self.pending_labels.is_empty()
+            || self.tasks.iter().any(|task| task.migrating);
         let interval = if busy { 80 } else { 250 };
         ctx.request_repaint_after(Duration::from_millis(interval));
     }
@@ -783,6 +859,12 @@ pub fn is_torrent_path(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
+}
+
+/// 判断输入是否为 HTTP/HTTPS 普通下载直链（忽略大小写与首尾空白）。
+pub fn is_http_link(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
 }
 
 pub fn read_torrent_file(path: &Path) -> Result<(String, Vec<u8>), String> {
@@ -817,5 +899,30 @@ pub fn open_in_file_manager(path: &Path) {
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
+/// 打开所在文件夹并选中指定文件（用于 HTTP 直链的单个文件）。
+pub fn reveal_in_file_manager(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let mut select_arg = std::ffi::OsString::from("/select,");
+        select_arg.push(path.as_os_str());
+        let _ = std::process::Command::new("explorer")
+            .arg(select_arg)
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            open_in_file_manager(parent);
+        }
     }
 }

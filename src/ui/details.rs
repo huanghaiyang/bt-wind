@@ -3,14 +3,14 @@ use eframe::egui::{
 };
 
 use bt_wind::{
-    TaskStatus, TaskView,
-    util::{format_bytes, format_eta, format_speed, percent_text},
+    TaskKind, TaskStatus, TaskView,
+    util::{format_bytes, format_eta, format_speed},
 };
 
 use super::{
     app::{BtWindApp, ToastKind},
     icons::{self, Icon},
-    tasks::status_style,
+    tasks::{task_percent_text, task_status_style},
     theme,
     widgets::{self, ButtonKind, IconButtonStyle},
 };
@@ -92,8 +92,9 @@ impl BtWindApp {
 
     fn paint_details_content(&mut self, ui: &mut Ui, task: &TaskView) {
         let width = ui.available_width();
-        let style = status_style(&task.status);
+        let style = task_status_style(task);
         let painter = ui.painter().clone();
+        let is_http = task.kind == TaskKind::Http;
 
         // ---------- 标识区：图标 + 名称 + 状态 ----------
         let tile_size = 46.0;
@@ -149,28 +150,51 @@ impl BtWindApp {
             style.bg,
         );
 
-        // ---------- 特征码 ----------
+        // ---------- 特征码 / 下载链接 ----------
         let (hash_rect, _) = ui.allocate_exact_size(vec2(width, 40.0), Sense::hover());
+        let (ident_label, ident_full, ident_font, copy_tip, copy_toast) = if is_http {
+            (
+                "下载链接",
+                task.url.clone(),
+                theme::font(11.0),
+                "复制下载链接",
+                "已复制下载链接",
+            )
+        } else {
+            (
+                "特征码",
+                task.info_hash.clone(),
+                theme::mono_font(10.5),
+                "复制特征码",
+                "已复制特征码",
+            )
+        };
         painter.text(
             pos2(hash_rect.left(), hash_rect.top() + 8.0),
             Align2::LEFT_CENTER,
-            "特征码",
+            ident_label,
             theme::font(11.0),
             theme::TEXT_MUTED,
         );
         let hash_text = widgets::elide(
             &painter,
-            &task.info_hash,
-            theme::mono_font(10.5),
+            &ident_full,
+            ident_font.clone(),
             (hash_rect.width() - 34.0).max(40.0),
         );
         painter.text(
             pos2(hash_rect.left(), hash_rect.top() + 25.0),
             Align2::LEFT_CENTER,
             hash_text,
-            theme::mono_font(10.5),
+            ident_font,
             theme::TEXT_SUB,
         );
+        ui.interact(
+            hash_rect,
+            ui.scope_id().with(("details_ident_hover", task.info_hash.as_str())),
+            Sense::hover(),
+        )
+        .on_hover_text(ident_full.clone());
         let copy_rect = Rect::from_center_size(
             pos2(hash_rect.right() - 13.0, hash_rect.top() + 22.0),
             vec2(28.0, 28.0),
@@ -182,13 +206,13 @@ impl BtWindApp {
             copy_id,
             Icon::Copy,
             IconButtonStyle::neutral(),
-            "复制特征码",
+            copy_tip,
             true,
         )
         .clicked()
         {
-            ui.ctx().copy_text(task.info_hash.clone());
-            self.toast("已复制特征码", ToastKind::Success);
+            ui.ctx().copy_text(ident_full);
+            self.toast(copy_toast, ToastKind::Success);
         }
 
         ui.add_space(8.0);
@@ -204,11 +228,26 @@ impl BtWindApp {
         painter.text(
             pos2(px, card.top() + 16.0),
             Align2::LEFT_TOP,
-            percent_text(task.progress, task.finished),
+            task_percent_text(task),
             theme::bold_font(27.0),
             style.accent,
         );
-        let right_text = if task.has_metadata && task.total_bytes > 0 {
+        let right_text = if is_http {
+            if task.total_bytes > 0 {
+                format!(
+                    "已下载 {} / {}",
+                    format_bytes(task.progress_bytes),
+                    format_bytes(task.total_bytes)
+                )
+            } else if task.finished {
+                format!("已下载 {}", format_bytes(task.progress_bytes))
+            } else {
+                format!(
+                    "已下载 {} / 大小未知",
+                    format_bytes(task.progress_bytes)
+                )
+            }
+        } else if task.has_metadata && task.total_bytes > 0 {
             format!(
                 "已下载 {} / {}",
                 format_bytes(task.progress_bytes),
@@ -243,23 +282,116 @@ impl BtWindApp {
             theme::bold_font(12.5),
             down_color,
         );
-        let up_text = format!("↑ {}", format_speed(task.upload_bps));
-        let up_color = if task.upload_bps > 0 { theme::TEAL } else { theme::TEXT_MUTED };
+        if is_http {
+            let http_meta = if let Some(secs) = task.eta_secs {
+                format!("剩余 {}", format_eta(secs))
+            } else if task.total_bytes == 0 && matches!(task.status, TaskStatus::Downloading) {
+                "大小未知".to_string()
+            } else {
+                "直链下载".to_string()
+            };
+            painter.text(
+                pos2(card.right() - 14.0, row_y),
+                Align2::RIGHT_CENTER,
+                widgets::elide(&painter, &http_meta, theme::font(11.5), pw * 0.4),
+                theme::font(11.5),
+                theme::TEXT_SUB,
+            );
+        } else {
+            let up_text = format!("↑ {}", format_speed(task.upload_bps));
+            let up_color = if task.upload_bps > 0 { theme::TEAL } else { theme::TEXT_MUTED };
+            painter.text(
+                pos2(px + pw * 0.5, row_y),
+                Align2::LEFT_CENTER,
+                &up_text,
+                theme::font(12.5),
+                up_color,
+            );
+            let nodes_text = format!("{} 节点在线", task.peers_live);
+            painter.text(
+                pos2(card.right() - 14.0, row_y),
+                Align2::RIGHT_CENTER,
+                widgets::elide(&painter, &nodes_text, theme::font(11.5), pw * 0.36),
+                theme::font(11.5),
+                theme::TEXT_SUB,
+            );
+        }
+
+        ui.add_space(12.0);
+
+        // ---------- 保存位置 ----------
+        let save_h = 108.0;
+        let (save_card, _) = ui.allocate_exact_size(vec2(width, save_h), Sense::hover());
+        painter.rect_filled(save_card, 14, theme::SURFACE_ALT);
+        painter.rect_stroke(save_card, 14, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
         painter.text(
-            pos2(px + pw * 0.5, row_y),
+            pos2(save_card.left() + 14.0, save_card.top() + 17.0),
             Align2::LEFT_CENTER,
-            &up_text,
-            theme::font(12.5),
-            up_color,
+            "保存位置",
+            theme::font(11.0),
+            theme::TEXT_MUTED,
         );
-        let nodes_text = format!("{} 节点在线", task.peers_live);
+        let path_text = task.content_path.to_string_lossy().to_string();
+        let path_rect = Rect::from_min_size(pos2(save_card.left() + 14.0, save_card.top() + 28.0), vec2(save_card.width() - 28.0, 22.0));
         painter.text(
-            pos2(card.right() - 14.0, row_y),
-            Align2::RIGHT_CENTER,
-            widgets::elide(&painter, &nodes_text, theme::font(11.5), pw * 0.36),
-            theme::font(11.5),
-            theme::TEXT_SUB,
+            pos2(path_rect.left(), path_rect.center().y),
+            Align2::LEFT_CENTER,
+            widgets::elide(&painter, &path_text, theme::font(12.5), path_rect.width()),
+            theme::font(12.5),
+            theme::TEXT,
         );
+        let path_hover_id = ui.scope_id().with(("details_path_tip", task.info_hash.as_str()));
+        ui.interact(path_rect, path_hover_id, Sense::hover())
+            .on_hover_text(path_text);
+
+        let btn_gap = 8.0;
+        let half_w = ((save_card.width() - 28.0 - btn_gap) * 0.5).max(60.0);
+        let btn_y = save_card.top() + 60.0;
+        let open_rect = Rect::from_min_size(
+            pos2(save_card.left() + 14.0, btn_y),
+            vec2(half_w, 34.0),
+        );
+        let migrate_rect = Rect::from_min_size(
+            pos2(open_rect.right() + btn_gap, btn_y),
+            vec2(half_w, 34.0),
+        );
+        let open_id = ui.scope_id().with(("details_open_folder", task.info_hash.as_str()));
+        if widgets::button_at(
+            ui,
+            open_rect,
+            open_id,
+            "打开文件夹",
+            Some(Icon::Folder),
+            ButtonKind::Secondary,
+            !task.migrating,
+        )
+        .clicked()
+            && !task.migrating
+        {
+            self.open_task_folder(task);
+        }
+
+        let can_migrate = task.status.is_completed() && !task.migrating;
+        let migrate_id = ui.scope_id().with(("details_migrate", task.info_hash.as_str()));
+        let migrate_resp = widgets::button_at(
+            ui,
+            migrate_rect,
+            migrate_id,
+            "迁移位置",
+            Some(Icon::Move),
+            ButtonKind::Secondary,
+            can_migrate,
+        );
+        let migrate_resp = if task.migrating {
+            migrate_resp.on_hover_text("正在迁移位置，请稍候…")
+        } else if !task.status.is_completed() {
+            migrate_resp.on_hover_text("下载完成后可迁移保存位置")
+        } else {
+            migrate_resp.on_hover_text("把已下载的文件移动到新的文件夹并更新保存位置")
+        };
+        if migrate_resp.clicked() && can_migrate {
+            self.open_migrate_dialog(task);
+        }
 
         ui.add_space(12.0);
 
@@ -284,6 +416,8 @@ impl BtWindApp {
         );
         ui.add_space(4.0);
 
+        let http_unknown_size = is_http && task.total_bytes == 0 && !task.finished;
+
         if files.is_empty() {
             let box_h = 66.0;
             let (empty_box, _) = ui.allocate_exact_size(vec2(width, box_h), Sense::hover());
@@ -292,7 +426,9 @@ impl BtWindApp {
             painter.text(
                 empty_box.center(),
                 Align2::CENTER_CENTER,
-                if task.has_metadata {
+                if is_http {
+                    "正在准备下载文件…"
+                } else if task.has_metadata {
                     "种子中没有可显示的文件"
                 } else {
                     "获取到种子信息后，会在这里列出文件"
@@ -325,8 +461,18 @@ impl BtWindApp {
                                 let file_icon = Rect::from_center_size(pos2(row.left() + 14.0, row.top() + 16.0), vec2(15.0, 15.0));
                                 icons::paint(rp, file_icon, Icon::File, theme::TEXT_MUTED, 1.5);
                                 let pct = (file.progress() * 100.0).clamp(0.0, 100.0);
-                                let pct_text = format!("{pct:.0}%");
-                                let pct_color = if pct >= 99.5 { theme::TEAL } else { theme::PRIMARY_TEXT };
+                                let pct_text = if http_unknown_size {
+                                    "—".to_string()
+                                } else {
+                                    format!("{pct:.0}%")
+                                };
+                                let pct_color = if http_unknown_size {
+                                    theme::TEXT_MUTED
+                                } else if pct >= 99.5 {
+                                    theme::TEAL
+                                } else {
+                                    theme::PRIMARY_TEXT
+                                };
                                 rp.text(
                                     pos2(row.right() - 10.0, row.top() + 16.0),
                                     Align2::RIGHT_CENTER,
@@ -348,7 +494,11 @@ impl BtWindApp {
                                     theme::font(12.5),
                                     theme::TEXT,
                                 );
-                                let size_text = format_bytes(file.size);
+                                let size_text = if http_unknown_size {
+                                    "大小未知".to_string()
+                                } else {
+                                    format_bytes(file.size)
+                                };
                                 let size_w = widgets::measure_text(rp, &size_text, theme::font(10.5));
                                 rp.text(
                                     pos2(row.right() - 10.0, row.top() + 34.0),
@@ -366,8 +516,13 @@ impl BtWindApp {
                                     widgets::paint_progress(rp, bar, file.progress(), pct_color, theme::SLATE_SOFT, None);
                                 }
                                 let row_id = ui.scope_id().with(("file_row", task.info_hash.as_str(), index));
+                                let hover_size = if http_unknown_size {
+                                    "大小未知".to_string()
+                                } else {
+                                    format_bytes(file.size)
+                                };
                                 ui.interact(row, row_id, Sense::hover())
-                                    .on_hover_text(format!("{}\n{}", file.path, format_bytes(file.size)));
+                                    .on_hover_text(format!("{}\n{}", file.path, hover_size));
                             }
                         });
         }
@@ -384,23 +539,39 @@ impl BtWindApp {
         } else {
             "—".to_string()
         };
-        let ratio_text = if task.uploaded_bytes == 0 && task.progress_bytes == 0 {
-            "—".to_string()
+        let metrics: [(&str, String, Color32); 6] = if is_http {
+            let file_size = if task.total_bytes > 0 {
+                format_bytes(task.total_bytes)
+            } else {
+                "未知".to_string()
+            };
+            [
+                ("下载速度", format_speed(task.download_bps), theme::PRIMARY_TEXT),
+                ("已下载", format_bytes(task.progress_bytes), theme::TEXT),
+                ("剩余时间", eta_text, theme::TEXT),
+                ("文件大小", file_size, theme::TEXT),
+                ("任务类型", "HTTP 直链".to_string(), theme::TEXT),
+                ("文件数量", format!("{} 个文件", task.file_count()), theme::TEXT),
+            ]
         } else {
-            format!("{:.2}", task.ratio())
+            let ratio_text = if task.uploaded_bytes == 0 && task.progress_bytes == 0 {
+                "—".to_string()
+            } else {
+                format!("{:.2}", task.ratio())
+            };
+            [
+                ("下载速度", format_speed(task.download_bps), theme::PRIMARY_TEXT),
+                ("上传速度", format_speed(task.upload_bps), theme::TEAL),
+                ("已上传", format_bytes(task.uploaded_bytes), theme::TEXT),
+                ("分享率", ratio_text, theme::TEXT),
+                (
+                    "在线 / 累计节点",
+                    format!("{} / {}", task.peers_live, task.peers_seen),
+                    theme::TEXT,
+                ),
+                ("剩余时间", eta_text, theme::TEXT),
+            ]
         };
-        let metrics: [(&str, String, Color32); 6] = [
-            ("下载速度", format_speed(task.download_bps), theme::PRIMARY_TEXT),
-            ("上传速度", format_speed(task.upload_bps), theme::TEAL),
-            ("已上传", format_bytes(task.uploaded_bytes), theme::TEXT),
-            ("分享率", ratio_text, theme::TEXT),
-            (
-                "在线 / 累计节点",
-                format!("{} / {}", task.peers_live, task.peers_seen),
-                theme::TEXT,
-            ),
-            ("剩余时间", eta_text, theme::TEXT),
-        ];
         let gap = 8.0;
         let cell_w = (width - gap) * 0.5;
         let cell_h = 62.0;
@@ -434,53 +605,10 @@ impl BtWindApp {
             );
         }
 
-        ui.add_space(12.0);
-
-        // ---------- 保存位置 ----------
-        let save_h = 108.0;
-        let (save_card, _) = ui.allocate_exact_size(vec2(width, save_h), Sense::hover());
-        painter.rect_filled(save_card, 14, theme::SURFACE_ALT);
-        painter.rect_stroke(save_card, 14, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
-        painter.text(
-            pos2(save_card.left() + 14.0, save_card.top() + 17.0),
-            Align2::LEFT_CENTER,
-            "保存位置",
-            theme::font(11.0),
-            theme::TEXT_MUTED,
-        );
-        let path_text = task.content_path.to_string_lossy().to_string();
-        let path_rect = Rect::from_min_size(pos2(save_card.left() + 14.0, save_card.top() + 28.0), vec2(save_card.width() - 28.0, 22.0));
-        painter.text(
-            pos2(path_rect.left(), path_rect.center().y),
-            Align2::LEFT_CENTER,
-            widgets::elide(&painter, &path_text, theme::font(12.5), path_rect.width()),
-            theme::font(12.5),
-            theme::TEXT,
-        );
-        let path_hover_id = ui.scope_id().with(("details_path_tip", task.info_hash.as_str()));
-        ui.interact(path_rect, path_hover_id, Sense::hover())
-            .on_hover_text(path_text);
-
-        let open_rect = Rect::from_min_size(pos2(save_card.left() + 14.0, save_card.top() + 60.0), vec2(save_card.width() - 28.0, 34.0));
-        let open_id = ui.scope_id().with(("details_open_folder", task.info_hash.as_str()));
-        if widgets::button_at(
-            ui,
-            open_rect,
-            open_id,
-            "打开文件夹",
-            Some(Icon::Folder),
-            ButtonKind::Secondary,
-            true,
-        )
-        .clicked()
-        {
-            self.open_task_folder(task);
-        }
-
         ui.add_space(14.0);
 
         // ---------- Tracker 列表 ----------
-        if !task.trackers.is_empty() {
+        if !is_http && !task.trackers.is_empty() {
             ui.add_space(14.0);
             let (t_title, _) = ui.allocate_exact_size(vec2(width, 24.0), Sense::hover());
             painter.text(
@@ -552,55 +680,85 @@ impl BtWindApp {
         let main_rect = Rect::from_min_size(pos2(inner_left, btn_y), vec2(main_w, 40.0));
         let del_rect = Rect::from_min_size(pos2(inner_left + main_w + gap, btn_y), vec2(delete_w, 40.0));
 
-        match &task.status {
-            TaskStatus::Downloading | TaskStatus::Checking | TaskStatus::FetchingMetadata => {
-                let id = ui.scope_id().with(("details_pause", task.info_hash.as_str()));
-                if widgets::button_at(
-                    ui,
-                    main_rect,
-                    id,
-                    "暂停下载",
-                    Some(Icon::Pause),
-                    ButtonKind::Secondary,
-                    true,
-                )
-                .clicked()
-                {
-                    self.engine.pause_task(task.info_hash.clone());
-                    self.force_refresh = true;
+        if task.migrating {
+            let id = ui.scope_id().with(("details_migrating", task.info_hash.as_str()));
+            let _ = widgets::button_at(
+                ui,
+                main_rect,
+                id,
+                "正在迁移位置…",
+                Some(Icon::Loader),
+                ButtonKind::Secondary,
+                false,
+            );
+        } else {
+            match &task.status {
+                TaskStatus::Downloading | TaskStatus::Checking | TaskStatus::FetchingMetadata => {
+                    let id = ui.scope_id().with(("details_pause", task.info_hash.as_str()));
+                    if widgets::button_at(
+                        ui,
+                        main_rect,
+                        id,
+                        "暂停下载",
+                        Some(Icon::Pause),
+                        ButtonKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.engine.pause_task(task.info_hash.clone());
+                        self.force_refresh = true;
+                    }
                 }
-            }
-            TaskStatus::Paused => {
-                let id = ui.scope_id().with(("details_resume", task.info_hash.as_str()));
-                if widgets::button_at(
-                    ui,
-                    main_rect,
-                    id,
-                    "继续下载",
-                    Some(Icon::Play),
-                    ButtonKind::Primary,
-                    true,
-                )
-                .clicked()
-                {
-                    self.engine.resume_task(task.info_hash.clone());
-                    self.force_refresh = true;
+                TaskStatus::Paused => {
+                    let id = ui.scope_id().with(("details_resume", task.info_hash.as_str()));
+                    if widgets::button_at(
+                        ui,
+                        main_rect,
+                        id,
+                        "继续下载",
+                        Some(Icon::Play),
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.engine.resume_task(task.info_hash.clone());
+                        self.force_refresh = true;
+                    }
                 }
-            }
-            TaskStatus::Completed | TaskStatus::Error(_) => {
-                let id = ui.scope_id().with(("details_folder_main", task.info_hash.as_str()));
-                if widgets::button_at(
-                    ui,
-                    main_rect,
-                    id,
-                    "打开文件夹",
-                    Some(Icon::Folder),
-                    ButtonKind::Secondary,
-                    true,
-                )
-                .clicked()
-                {
-                    self.open_task_folder(task);
+                TaskStatus::Error(_) if task.kind == TaskKind::Http => {
+                    let id = ui.scope_id().with(("details_retry", task.info_hash.as_str()));
+                    if widgets::button_at(
+                        ui,
+                        main_rect,
+                        id,
+                        "重试下载",
+                        Some(Icon::Refresh),
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.engine.resume_task(task.info_hash.clone());
+                        self.force_refresh = true;
+                    }
+                }
+                TaskStatus::Completed | TaskStatus::Error(_) => {
+                    let id = ui.scope_id().with(("details_folder_main", task.info_hash.as_str()));
+                    if widgets::button_at(
+                        ui,
+                        main_rect,
+                        id,
+                        "打开文件夹",
+                        Some(Icon::Folder),
+                        ButtonKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.open_task_folder(task);
+                    }
                 }
             }
         }
@@ -613,9 +771,10 @@ impl BtWindApp {
             "删除任务",
             Some(Icon::Trash),
             ButtonKind::DangerGhost,
-            true,
+            !task.migrating,
         )
         .clicked()
+            && !task.migrating
         {
             self.request_delete(task);
         }

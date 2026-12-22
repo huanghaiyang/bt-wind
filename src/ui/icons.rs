@@ -17,7 +17,6 @@ pub enum Icon {
     Copy,
     Close,
     Upload,
-    Magnet,
     File,
     Alert,
     Info,
@@ -25,6 +24,8 @@ pub enum Icon {
     Clipboard,
     Loader,
     Refresh,
+    Link,
+    Move,
 }
 
 /// 在给定矩形内绘制 24×24 网格的线性矢量图标。
@@ -150,23 +151,6 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
             poly(&[(7.3, 9.5), (12.0, 4.7), (16.7, 9.5)]);
             poly(&[(4.0, 16.0), (4.0, 20.0), (20.0, 20.0), (20.0, 16.0)]);
         }
-        Icon::Magnet => {
-            poly(&[
-                (5.0, 4.5),
-                (5.0, 13.0),
-                (5.8, 15.6),
-                (7.6, 17.8),
-                (9.8, 19.2),
-                (12.0, 19.8),
-                (14.2, 19.2),
-                (16.4, 17.8),
-                (18.2, 15.6),
-                (19.0, 13.0),
-                (19.0, 4.5),
-            ]);
-            line((3.0, 8.6), (7.0, 8.6));
-            line((17.0, 8.6), (21.0, 8.6));
-        }
         Icon::File => {
             poly(&[
                 (6.0, 3.0),
@@ -234,6 +218,22 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32, width: f
                 color,
                 Stroke::NONE,
             ));
+        }
+        Icon::Link => {
+            circle(12.0, 12.0, 8.5);
+            line((3.5, 12.0), (20.5, 12.0));
+            poly(&[
+                (12.0, 3.5),
+                (8.6, 12.0),
+                (12.0, 20.5),
+                (15.4, 12.0),
+                (12.0, 3.5),
+            ]);
+        }
+        Icon::Move => {
+            line((4.0, 12.0), (16.0, 12.0));
+            poly(&[(12.0, 8.0), (16.5, 12.0), (12.0, 16.5)]);
+            line((19.5, 5.0), (19.5, 19.0));
         }
     }
 }

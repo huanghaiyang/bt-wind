@@ -1,3 +1,9 @@
+use anyhow::{Context, Result, anyhow};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
 /// 以 1024 为进制展示文件大小，标签沿用用户熟悉的 KB / MB / GB。
 pub fn format_bytes(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -88,6 +94,100 @@ pub fn short_hash(hash: &str) -> String {
     }
 }
 
+/// 在阻塞上下文中移动文件或文件夹：优先原子重命名，跨卷时退回复制后删除源。
+/// 失败时会清理已复制出的目标，尽量保证源数据保持原样。
+pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
+    if !source.exists() {
+        return Err(anyhow!("源文件不存在：{}", source.display()));
+    }
+    if let Some(parent) = destination.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
+        }
+    }
+    match fs::rename(source, destination) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            if let Err(copy_err) = copy_recursive(source, destination) {
+                let _ = remove_path_blocking(destination);
+                return Err(anyhow!(
+                    "移动“{}”失败：重命名失败（{rename_err}），复制也失败（{copy_err}）",
+                    source.display()
+                ));
+            }
+            if let Err(remove_err) = remove_path_blocking(source) {
+                let _ = remove_path_blocking(destination);
+                return Err(anyhow!(
+                    "已复制到新位置，但删除原文件失败（{remove_err}），已撤销本次移动"
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn copy_recursive(source: &Path, destination: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(source)
+        .with_context(|| format!("无法读取源路径 {}", source.display()))?;
+    if meta.is_dir() {
+        fs::create_dir_all(destination)
+            .with_context(|| format!("无法创建目录 {}", destination.display()))?;
+        for entry in fs::read_dir(source)
+            .with_context(|| format!("无法读取目录 {}", source.display()))?
+        {
+            let entry = entry.with_context(|| format!("读取目录项失败 {}", source.display()))?;
+            copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(source, destination)
+            .with_context(|| format!("复制文件失败 {}", source.display()))?;
+        Ok(())
+    }
+}
+
+fn remove_path_blocking(path: &Path) -> Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(anyhow!("无法访问 {}：{err}", path.display())),
+    };
+    if meta.is_dir() {
+        fs::remove_dir_all(path).with_context(|| format!("无法删除目录 {}", path.display()))
+    } else {
+        fs::remove_file(path).with_context(|| format!("无法删除文件 {}", path.display()))
+    }
+}
+
+/// 生成不与现有文件冲突的文件路径：`name.ext`、`name (1).ext`、`name (2).ext`……
+pub fn unique_file_path(dir: &Path, file_name: &str) -> PathBuf {
+    let candidate = dir.join(file_name);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file_name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    for index in 1..10_000u32 {
+        let name = match ext {
+            Some(ext) if !ext.is_empty() => format!("{stem} ({index}).{ext}"),
+            _ => format!("{stem} ({index})"),
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}-{}", std::process::id()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -133,5 +233,34 @@ mod tests {
             short_hash("0123456789abcdef0123456789abcdef01234567"),
             "0123456789…234567"
         );
+    }
+
+    #[test]
+    fn moves_files_and_folders_and_picks_unique_names() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("util-move-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src-folder/sub")).unwrap();
+        fs::write(root.join("src-file.txt"), b"hello").unwrap();
+        fs::write(root.join("src-folder/sub/a.bin"), b"abc").unwrap();
+
+        move_path_blocking(&root.join("src-file.txt"), &root.join("dst/文件.txt")).unwrap();
+        assert_eq!(fs::read(root.join("dst/文件.txt")).unwrap(), b"hello");
+        assert!(!root.join("src-file.txt").exists());
+
+        move_path_blocking(&root.join("src-folder"), &root.join("dst-folder")).unwrap();
+        assert_eq!(fs::read(root.join("dst-folder/sub/a.bin")).unwrap(), b"abc");
+        assert!(!root.join("src-folder").exists());
+
+        fs::write(root.join("dup.txt"), b"1").unwrap();
+        let second = unique_file_path(&root, "dup.txt");
+        assert_eq!(second.file_name().unwrap(), "dup (1).txt");
+        fs::write(&second, b"2").unwrap();
+        let third = unique_file_path(&root, "dup.txt");
+        assert_eq!(third.file_name().unwrap(), "dup (2).txt");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

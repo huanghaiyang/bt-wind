@@ -5,7 +5,7 @@
 
 use std::{fs, sync::Arc};
 
-use bt_wind::{TaskStatus, TaskView, engine::FileView};
+use bt_wind::{TaskKind, TaskStatus, TaskView, engine::FileView};
 
 use super::app::{BtWindApp, Page, ToastKind};
 use super::dialogs::AddDialog;
@@ -30,6 +30,8 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
         info_hash: fake_hash(seed),
         name: name.to_string(),
         status,
+        kind: TaskKind::Torrent,
+        url: String::new(),
         total_bytes: 0,
         progress_bytes: 0,
         progress: 0.0,
@@ -39,6 +41,7 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
         peers_live: 0,
         peers_seen: 0,
         eta_secs: None,
+        is_multi_file: false,
         content_path: download_dir.join(name),
         files: Arc::new(Vec::new()),
         trackers: Vec::new(),
@@ -46,6 +49,7 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
         finished: false,
         seeding: false,
         has_metadata,
+        migrating: false,
     }
 }
 
@@ -77,6 +81,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     iso.peers_live = 36;
     iso.peers_seen = 148;
     iso.eta_secs = Some(342);
+    iso.content_path = download_dir.to_path_buf();
     iso.files = Arc::new(vec![file(&iso.name, iso.total_bytes, iso.progress_bytes)]);
     iso.trackers = sample_trackers();
 
@@ -97,6 +102,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     suite.peers_live = 18;
     suite.peers_seen = 96;
     suite.eta_secs = Some(233);
+    suite.is_multi_file = true;
     suite.files = Arc::new(vec![
         file("RustRover-2026.3/bin/rustrover64.exe", 920_000_000, 920_000_000),
         file("RustRover-2026.3/bin/rustrover.aab", 860_000_000, 812_000_000),
@@ -150,6 +156,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     checking.progress = 0.352;
     checking.peers_live = 9;
     checking.peers_seen = 40;
+    checking.is_multi_file = true;
     checking.files = Arc::new(vec![
         file("Blender-5.1-Demo/scenes/forest.blend", 820_000_000, 820_000_000),
         file("Blender-5.1-Demo/textures/pack.zip", 415_000_000, 0),
@@ -170,6 +177,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     paused.uploaded_bytes = 128_000_000;
     paused.peers_live = 0;
     paused.peers_seen = 54;
+    paused.content_path = download_dir.to_path_buf();
     paused.files = Arc::new(vec![file(&paused.name, paused.total_bytes, paused.progress_bytes)]);
     paused.trackers = sample_trackers().into_iter().take(3).collect();
 
@@ -190,6 +198,7 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     completed.uploaded_bytes = 12_300_000_000;
     completed.peers_live = 4;
     completed.peers_seen = 120;
+    completed.is_multi_file = true;
     completed.files = Arc::new(vec![
         file("Criterion-4K/01-七武士-1954.mkv", 12_400_000_000, 12_400_000_000),
         file("Criterion-4K/02-雨中曲-1952.mkv", 9_800_000_000, 9_800_000_000),
@@ -212,6 +221,74 @@ fn fake_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     vec![iso, suite, magnet, checking, paused, completed, error]
 }
 
+fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
+    let completed_name = "rust-1.99.0-x86_64-pc-windows-msvc.exe";
+    let completed_total = 312_000_000u64;
+    let completed = TaskView {
+        id: 1_000_002,
+        info_hash: "http-1000002".to_string(),
+        name: completed_name.to_string(),
+        status: TaskStatus::Completed,
+        kind: TaskKind::Http,
+        url: "https://static.rust-lang.org/dist/rust-1.99.0-x86_64-pc-windows-msvc.exe".to_string(),
+        total_bytes: completed_total,
+        progress_bytes: completed_total,
+        progress: 1.0,
+        download_bps: 0,
+        upload_bps: 0,
+        uploaded_bytes: 0,
+        peers_live: 0,
+        peers_seen: 0,
+        eta_secs: None,
+        is_multi_file: false,
+        content_path: download_dir.join(completed_name),
+        files: Arc::new(vec![file(completed_name, completed_total, completed_total)]),
+        trackers: Vec::new(),
+        error: None,
+        finished: true,
+        seeding: false,
+        has_metadata: true,
+        migrating: false,
+    };
+
+    let downloading_name = "RustRover-2026.3-linux-x64.tar.gz";
+    let downloading_total = 1_240_000_000u64;
+    let downloading_progress = 514_000_000u64;
+    let downloading = TaskView {
+        id: 1_000_001,
+        info_hash: "http-1000001".to_string(),
+        name: downloading_name.to_string(),
+        status: TaskStatus::Downloading,
+        kind: TaskKind::Http,
+        url: "https://download.jetbrains.com/rustrover/RustRover-2026.3-linux-x64.tar.gz"
+            .to_string(),
+        total_bytes: downloading_total,
+        progress_bytes: downloading_progress,
+        progress: downloading_progress as f32 / downloading_total as f32,
+        download_bps: 5_400_000,
+        upload_bps: 0,
+        uploaded_bytes: 0,
+        peers_live: 0,
+        peers_seen: 0,
+        eta_secs: Some(134),
+        is_multi_file: false,
+        content_path: download_dir.join(downloading_name),
+        files: Arc::new(vec![file(
+            downloading_name,
+            downloading_total,
+            downloading_progress,
+        )]),
+        trackers: Vec::new(),
+        error: None,
+        finished: false,
+        seeding: false,
+        has_metadata: true,
+        migrating: false,
+    };
+
+    vec![completed, downloading]
+}
+
 fn preview_torrent_bytes() -> Vec<u8> {
     let announce = "http://tracker.example.com:6969/announce";
     let name = "BT-Wind-Demo.iso";
@@ -232,6 +309,7 @@ impl BtWindApp {
     pub(crate) fn apply_preview(&mut self, scenario: &str) {
         self.preview_static = true;
         self.quick_target_dir = None;
+        self.migrate_dialog = None;
         let download_dir = self.engine.download_dir();
         let scenario = scenario.trim().to_ascii_lowercase();
         match scenario.as_str() {
@@ -258,9 +336,11 @@ impl BtWindApp {
             "add_magnet_error" => {
                 self.open_add_dialog(None);
                 if let Some(dialog) = self.add_dialog.as_mut() {
-                    dialog.magnet_text = "https://example.com/not-a-magnet-link".to_string();
-                    dialog.error =
-                        Some("请输入以 magnet: 开头的磁力链接，或 40 位 BTv1 特征码".to_string());
+                    dialog.magnet_text = "not-a-valid-link".to_string();
+                    dialog.error = Some(
+                        "请输入 HTTP/HTTPS 下载链接、magnet 磁力链接或 40 位 BTv1 特征码"
+                            .to_string(),
+                    );
                 }
             }
             "add_magnet_custom" => {
@@ -308,6 +388,23 @@ impl BtWindApp {
             "search_empty" => {
                 self.tasks = fake_tasks(&download_dir);
                 self.search = "不存在的关键词".to_string();
+            }
+            "http" => {
+                let mut tasks = fake_http_tasks(&download_dir);
+                tasks.extend(fake_tasks(&download_dir));
+                self.selected_hash = Some(tasks[0].info_hash.clone());
+                self.tasks = tasks;
+            }
+            "migrate" => {
+                let mut tasks = fake_http_tasks(&download_dir);
+                tasks.extend(fake_tasks(&download_dir));
+                self.selected_hash = Some(tasks[0].info_hash.clone());
+                let completed = tasks[0].clone();
+                self.tasks = tasks;
+                self.open_migrate_dialog(&completed);
+                if let Some(dialog) = self.migrate_dialog.as_mut() {
+                    dialog.target_dir = download_dir.join("归档").display().to_string();
+                }
             }
             "drop_overlay" => {
                 let tasks = fake_tasks(&download_dir);
