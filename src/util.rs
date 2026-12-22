@@ -1,8 +1,39 @@
 use anyhow::{Context, Result, anyhow};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
+    io::Read,
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
+
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 阻塞式计算文件 SHA-256（流式读取，不把大文件一次性读入内存）。
+pub fn sha256_file_blocking(path: &Path, mut on_progress: impl FnMut(u64)) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("无法打开文件 {}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done = 0u64;
+    loop {
+        let read = file
+            .read(&mut buf)
+            .with_context(|| format!("读取文件失败 {}", path.display()))?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
+        done += read as u64;
+        on_progress(done);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
 
 /// 以 1024 为进制展示文件大小，标签沿用用户熟悉的 KB / MB / GB。
 pub fn format_bytes(bytes: u64) -> String {

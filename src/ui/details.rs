@@ -3,7 +3,7 @@ use eframe::egui::{
 };
 
 use bt_wind::{
-    TaskKind, TaskStatus, TaskView,
+    TaskKind, TaskStatus, TaskView, UpdateState, VerifyState,
     util::{format_bytes, format_eta, format_speed},
 };
 
@@ -225,22 +225,41 @@ impl BtWindApp {
         let px = card.left() + 14.0;
         let pw = card.width() - 28.0;
 
-        let show_progress = !task.finished;
+        let show_progress = task.shows_progress();
         painter.text(
             pos2(px, card.top() + 16.0),
             Align2::LEFT_TOP,
             if show_progress {
                 task_percent_text(task)
+            } else if task.verify.is_failed() {
+                "校验失败".to_string()
             } else {
                 "已完成".to_string()
             },
             theme::bold_font(27.0),
             style.accent,
         );
-        let right_text = if is_http {
+        let amount_label = if task.is_verifying() {
+            "已校验"
+        } else {
+            "已下载"
+        };
+        let failed_summary = if task.status.is_completed() {
+            match &task.verify {
+                VerifyState::Failed { failed_files, .. } => {
+                    Some(format!("{} 个文件损坏或缺失", failed_files.len()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let right_text = if let Some(text) = failed_summary {
+            text
+        } else if is_http {
             if task.total_bytes > 0 {
                 format!(
-                    "已下载 {} / {}",
+                    "{amount_label} {} / {}",
                     format_bytes(task.progress_bytes),
                     format_bytes(task.total_bytes)
                 )
@@ -254,7 +273,7 @@ impl BtWindApp {
             }
         } else if task.has_metadata && task.total_bytes > 0 {
             format!(
-                "已下载 {} / {}",
+                "{amount_label} {} / {}",
                 format_bytes(task.progress_bytes),
                 format_bytes(task.total_bytes)
             )
@@ -271,19 +290,35 @@ impl BtWindApp {
 
         if show_progress {
             let bar_rect = Rect::from_min_size(pos2(px, card.top() + 58.0), vec2(pw, 8.0));
-            let phase = if matches!(task.status, TaskStatus::Downloading) && !task.finished {
+            let phase = if (matches!(task.status, TaskStatus::Downloading) && !task.finished)
+                || task.is_verifying()
+                || task.is_updating()
+            {
                 Some(ui.input(|i| i.time) as f32)
             } else {
                 None
             };
             widgets::paint_progress(&painter, bar_rect, task.progress, style.accent, theme::SLATE_SOFT, phase);
         } else {
+            let (note, color) = match &task.verify {
+                VerifyState::Failed { .. } => (
+                    "校验未通过，可在下方重新下载修复".to_string(),
+                    theme::RED,
+                ),
+                _ => match &task.update {
+                    UpdateState::Available { .. } => (
+                        "发现新版本，可在下方更新下载".to_string(),
+                        theme::PRIMARY_TEXT,
+                    ),
+                    _ => ("下载完成，文件已完整保存到本地".to_string(), theme::TEXT_SUB),
+                },
+            };
             painter.text(
                 pos2(px, card.top() + 62.0),
                 Align2::LEFT_CENTER,
-                "下载完成，文件已完整保存到本地",
+                widgets::elide(&painter, &note, theme::font(11.5), pw),
                 theme::font(11.5),
-                theme::TEXT_SUB,
+                color,
             );
         }
 
@@ -371,6 +406,7 @@ impl BtWindApp {
             vec2(half_w, 34.0),
         );
         let open_id = ui.scope_id().with(("details_open_folder", task.info_hash.as_str()));
+        let can_open = !task.is_operating();
         if widgets::button_at(
             ui,
             open_rect,
@@ -378,15 +414,15 @@ impl BtWindApp {
             "打开文件夹",
             Some(Icon::Folder),
             ButtonKind::Secondary,
-            !task.migrating,
+            can_open,
         )
         .clicked()
-            && !task.migrating
+            && can_open
         {
             self.open_task_folder(task);
         }
 
-        let can_migrate = task.status.is_completed() && !task.migrating;
+        let can_migrate = task.status.is_completed() && !task.is_operating();
         let migrate_id = ui.scope_id().with(("details_migrate", task.info_hash.as_str()));
         let migrate_resp = widgets::button_at(
             ui,
@@ -397,8 +433,8 @@ impl BtWindApp {
             ButtonKind::Secondary,
             can_migrate,
         );
-        let migrate_resp = if task.migrating {
-            migrate_resp.on_hover_text("正在迁移位置，请稍候…")
+        let migrate_resp = if task.is_operating() {
+            migrate_resp.on_hover_text("任务正在校验或更新，请稍候…")
         } else if !task.status.is_completed() {
             migrate_resp.on_hover_text("下载完成后可迁移保存位置")
         } else {
@@ -409,6 +445,17 @@ impl BtWindApp {
         }
 
         ui.add_space(12.0);
+
+        // ---------- 文件校验与更新 ----------
+        if task.status.is_completed()
+            || task.is_verifying()
+            || task.is_updating()
+            || task.verify.is_failed()
+            || task.verify.is_repairing()
+        {
+            self.show_maintenance_card(ui, task, width);
+            ui.add_space(12.0);
+        }
 
         // ---------- 文件列表 ----------
         let files: Vec<&bt_wind::engine::FileView> = task.files.iter().filter(|f| !f.padding).collect();
@@ -432,6 +479,11 @@ impl BtWindApp {
         ui.add_space(4.0);
 
         let http_unknown_size = is_http && task.total_bytes == 0 && !task.finished;
+        let checking_files = task.is_verifying();
+        let failed_files: Option<&[String]> = match &task.verify {
+            VerifyState::Failed { failed_files, .. } => Some(failed_files.as_slice()),
+            _ => None,
+        };
 
         if files.is_empty() {
             let box_h = 66.0;
@@ -473,15 +525,29 @@ impl BtWindApp {
                                 let row_w = ui.available_width();
                                 let (row, _) = ui.allocate_exact_size(vec2(row_w, 48.0), Sense::hover());
                                 let rp = ui.painter();
+                                let is_failed = failed_files
+                                    .is_some_and(|list| list.iter().any(|path| path == &file.path));
                                 let file_icon = Rect::from_center_size(pos2(row.left() + 14.0, row.top() + 16.0), vec2(15.0, 15.0));
-                                icons::paint(rp, file_icon, Icon::File, theme::TEXT_MUTED, 1.5);
+                                icons::paint(
+                                    rp,
+                                    file_icon,
+                                    if is_failed { Icon::Alert } else { Icon::File },
+                                    if is_failed { theme::RED } else { theme::TEXT_MUTED },
+                                    1.5,
+                                );
                                 let pct = (file.progress() * 100.0).clamp(0.0, 100.0);
-                                let pct_text = if http_unknown_size {
+                                let pct_text = if is_failed {
+                                    "校验失败".to_string()
+                                } else if checking_files {
+                                    "—".to_string()
+                                } else if http_unknown_size {
                                     "—".to_string()
                                 } else {
                                     format!("{pct:.0}%")
                                 };
-                                let pct_color = if http_unknown_size {
+                                let pct_color = if is_failed {
+                                    theme::RED
+                                } else if checking_files || http_unknown_size {
                                     theme::TEXT_MUTED
                                 } else if pct >= 99.5 {
                                     theme::TEAL
@@ -507,10 +573,12 @@ impl BtWindApp {
                                     Align2::LEFT_CENTER,
                                     path_text,
                                     theme::font(12.5),
-                                    theme::TEXT,
+                                    if is_failed { theme::RED } else { theme::TEXT },
                                 );
                                 let size_text = if http_unknown_size {
                                     "大小未知".to_string()
+                                } else if is_failed {
+                                    format!("{} · 需重新下载", format_bytes(file.size))
                                 } else {
                                     format_bytes(file.size)
                                 };
@@ -520,10 +588,13 @@ impl BtWindApp {
                                     Align2::RIGHT_CENTER,
                                     &size_text,
                                     theme::font(10.5),
-                                    theme::TEXT_MUTED,
+                                    if is_failed { theme::RED } else { theme::TEXT_MUTED },
                                 );
                                 let bar_right = row.right() - 10.0 - size_w - 8.0;
-                                if !task.finished && bar_right - (row.left() + 28.0) > 20.0 {
+                                let show_file_bar = (!task.finished || task.is_updating())
+                                    && !checking_files
+                                    && !is_failed;
+                                if show_file_bar && bar_right - (row.left() + 28.0) > 20.0 {
                                     let bar = Rect::from_min_max(
                                         pos2(row.left() + 28.0, row.top() + 32.0),
                                         pos2(bar_right, row.top() + 36.0),
@@ -545,7 +616,9 @@ impl BtWindApp {
         ui.add_space(12.0);
 
         // ---------- 信息格 ----------
-        let eta_text = if task.status.is_completed() {
+        let eta_text = if task.is_verifying() || task.is_updating() {
+            "—".to_string()
+        } else if task.status.is_completed() {
             "已完成".to_string()
         } else if let Some(secs) = task.eta_secs {
             format_eta(secs)
@@ -671,6 +744,289 @@ impl BtWindApp {
         ui.add_space(14.0);
     }
 
+    fn show_maintenance_card(&mut self, ui: &mut Ui, task: &TaskView, width: f32) {
+        let is_http = task.kind == TaskKind::Http;
+        let card_h = if is_http { 168.0 } else { 128.0 };
+        let (card, _) = ui.allocate_exact_size(vec2(width, card_h), Sense::hover());
+        let painter = ui.painter().clone();
+        painter.rect_filled(card, 14, theme::SURFACE_ALT);
+        painter.rect_stroke(card, 14, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+
+        let left = card.left() + 14.0;
+        let inner_w = card.width() - 28.0;
+        let gap = 8.0;
+        let half_w = ((inner_w - gap) * 0.5).max(60.0);
+        let btn_h = 34.0;
+        let enabled_base = task.status.is_completed() && !task.is_operating();
+
+        painter.text(
+            pos2(left, card.top() + 17.0),
+            Align2::LEFT_CENTER,
+            "校验与更新",
+            theme::bold_font(13.5),
+            theme::TEXT,
+        );
+
+        // ---------- 文件校验 ----------
+        let (verify_text, verify_color) = match &task.verify {
+            VerifyState::NotChecked => (
+                "尚未校验，可检查已下载文件是否损坏或缺失".to_string(),
+                theme::TEXT_SUB,
+            ),
+            VerifyState::Checking => (
+                format!("正在校验文件完整性：{}", task_percent_text(task)),
+                theme::AMBER_TEXT,
+            ),
+            VerifyState::Passed { .. } => (
+                "校验通过：全部文件与下载源一致".to_string(),
+                theme::TEAL,
+            ),
+            VerifyState::Failed {
+                failed_files,
+                failed_bytes,
+                ..
+            } => (
+                format!(
+                    "校验失败：{} 个文件损坏或缺失（共 {}）",
+                    failed_files.len(),
+                    format_bytes(*failed_bytes)
+                ),
+                theme::RED,
+            ),
+            VerifyState::Repairing { .. } => (
+                "正在重新下载损坏或缺失的文件…".to_string(),
+                theme::PRIMARY_TEXT,
+            ),
+        };
+        painter.text(
+            pos2(left, card.top() + 43.0),
+            Align2::LEFT_CENTER,
+            widgets::elide(&painter, &verify_text, theme::font(11.5), inner_w),
+            theme::font(11.5),
+            verify_color,
+        );
+        let verify_y = card.top() + 56.0;
+        let full_rect = Rect::from_min_size(pos2(left, verify_y), vec2(inner_w, btn_h));
+        let left_rect = Rect::from_min_size(pos2(left, verify_y), vec2(half_w, btn_h));
+        let right_rect =
+            Rect::from_min_size(pos2(left + half_w + gap, verify_y), vec2(half_w, btn_h));
+        match &task.verify {
+            VerifyState::Failed { .. } => {
+                let recheck_id = ui.scope_id().with(("maint_recheck", task.info_hash.as_str()));
+                if widgets::button_at(
+                    ui,
+                    left_rect,
+                    recheck_id,
+                    "重新校验",
+                    Some(Icon::Refresh),
+                    ButtonKind::Secondary,
+                    enabled_base,
+                )
+                .clicked()
+                    && enabled_base
+                {
+                    self.engine.verify_task(task.info_hash.clone());
+                    self.force_refresh = true;
+                }
+                let repair_id = ui.scope_id().with(("maint_redownload", task.info_hash.as_str()));
+                let repair_resp = widgets::button_at(
+                    ui,
+                    right_rect,
+                    repair_id,
+                    "重新下载失败文件",
+                    Some(Icon::Download),
+                    ButtonKind::Primary,
+                    enabled_base,
+                );
+                let repair_resp = repair_resp.on_hover_text("只重新下载校验失败或缺失的文件");
+                if repair_resp.clicked() && enabled_base {
+                    self.engine.redownload_failed(task.info_hash.clone());
+                    self.force_refresh = true;
+                }
+            }
+            VerifyState::Checking => {
+                let id = ui.scope_id().with(("maint_verifying", task.info_hash.as_str()));
+                let _ = widgets::button_at(
+                    ui,
+                    full_rect,
+                    id,
+                    "正在校验文件…",
+                    Some(Icon::Loader),
+                    ButtonKind::Secondary,
+                    false,
+                );
+            }
+            VerifyState::Repairing { .. } => {
+                let id = ui.scope_id().with(("maint_repairing", task.info_hash.as_str()));
+                let _ = widgets::button_at(
+                    ui,
+                    full_rect,
+                    id,
+                    "正在重新下载…",
+                    Some(Icon::Loader),
+                    ButtonKind::Secondary,
+                    false,
+                );
+            }
+            _ => {
+                let id = ui.scope_id().with(("maint_verify", task.info_hash.as_str()));
+                if widgets::button_at(
+                    ui,
+                    full_rect,
+                    id,
+                    "校验文件",
+                    Some(Icon::CheckCircle),
+                    ButtonKind::Secondary,
+                    enabled_base,
+                )
+                .clicked()
+                    && enabled_base
+                {
+                    self.engine.verify_task(task.info_hash.clone());
+                    self.force_refresh = true;
+                }
+            }
+        }
+
+        // ---------- 在线更新 ----------
+        if !is_http {
+            painter.text(
+                pos2(left, card.top() + 108.0),
+                Align2::LEFT_CENTER,
+                "BT 种子内容由特征码固定，不支持在线检查更新",
+                theme::font(11.5),
+                theme::TEXT_MUTED,
+            );
+            return;
+        }
+        let (update_text, update_color) = match &task.update {
+            UpdateState::NotSupported | UpdateState::Idle => {
+                ("尚未检查更新".to_string(), theme::TEXT_MUTED)
+            }
+            UpdateState::Checking => (
+                "正在向服务器查询是否有新版本…".to_string(),
+                theme::PRIMARY_TEXT,
+            ),
+            UpdateState::UpToDate { summary, .. } => {
+                (format!("已是最新版本：{summary}"), theme::TEAL)
+            }
+            UpdateState::Available {
+                old_size,
+                new_size,
+                ..
+            } => (
+                format!(
+                    "发现新版本：{} → {}",
+                    format_bytes(*old_size),
+                    format_bytes(*new_size)
+                ),
+                theme::PRIMARY_TEXT,
+            ),
+            UpdateState::Updating => (
+                format!("正在下载更新：{}", task_percent_text(task)),
+                theme::PRIMARY_TEXT,
+            ),
+            UpdateState::Failed { message } => {
+                (format!("检查更新失败：{message}"), theme::RED)
+            }
+        };
+        painter.text(
+            pos2(left, card.top() + 108.0),
+            Align2::LEFT_CENTER,
+            widgets::elide(&painter, &update_text, theme::font(11.5), inner_w),
+            theme::font(11.5),
+            update_color,
+        );
+        let update_y = card.top() + 122.0;
+        let full_rect = Rect::from_min_size(pos2(left, update_y), vec2(inner_w, btn_h));
+        let left_rect = Rect::from_min_size(pos2(left, update_y), vec2(half_w, btn_h));
+        let right_rect =
+            Rect::from_min_size(pos2(left + half_w + gap, update_y), vec2(half_w, btn_h));
+        match &task.update {
+            UpdateState::Available { .. } => {
+                let recheck_id = ui.scope_id().with(("maint_update_check", task.info_hash.as_str()));
+                if widgets::button_at(
+                    ui,
+                    left_rect,
+                    recheck_id,
+                    "重新检查",
+                    Some(Icon::Refresh),
+                    ButtonKind::Secondary,
+                    enabled_base,
+                )
+                .clicked()
+                    && enabled_base
+                {
+                    self.engine.check_update(task.info_hash.clone());
+                    self.force_refresh = true;
+                }
+                let update_id = ui.scope_id().with(("maint_update_start", task.info_hash.as_str()));
+                if widgets::button_at(
+                    ui,
+                    right_rect,
+                    update_id,
+                    "更新下载",
+                    Some(Icon::Download),
+                    ButtonKind::Primary,
+                    enabled_base,
+                )
+                .clicked()
+                    && enabled_base
+                {
+                    self.engine.update_task(task.info_hash.clone());
+                    self.force_refresh = true;
+                }
+            }
+            UpdateState::Checking => {
+                let id = ui.scope_id().with(("maint_checking_update", task.info_hash.as_str()));
+                let _ = widgets::button_at(
+                    ui,
+                    full_rect,
+                    id,
+                    "正在检查更新…",
+                    Some(Icon::Loader),
+                    ButtonKind::Secondary,
+                    false,
+                );
+            }
+            UpdateState::Updating => {
+                let id = ui.scope_id().with(("maint_updating", task.info_hash.as_str()));
+                let _ = widgets::button_at(
+                    ui,
+                    full_rect,
+                    id,
+                    "正在更新下载…",
+                    Some(Icon::Loader),
+                    ButtonKind::Secondary,
+                    false,
+                );
+            }
+            UpdateState::NotSupported => {}
+            UpdateState::Idle | UpdateState::UpToDate { .. } | UpdateState::Failed { .. } => {
+                let id = ui.scope_id().with(("maint_check_update", task.info_hash.as_str()));
+                let label = match &task.update {
+                    UpdateState::Idle => "检查更新",
+                    _ => "重新检查更新",
+                };
+                if widgets::button_at(
+                    ui,
+                    full_rect,
+                    id,
+                    label,
+                    Some(Icon::Refresh),
+                    ButtonKind::Secondary,
+                    enabled_base,
+                )
+                .clicked()
+                    && enabled_base
+                {
+                    self.engine.check_update(task.info_hash.clone());
+                    self.force_refresh = true;
+                }
+            }
+        }
+    }
+
     fn show_details_action_bar(&mut self, ui: &mut Ui, rect: Rect, task: &TaskView) {
         let painter = ui.painter().clone();
         let bar = Rect::from_min_max(
@@ -702,6 +1058,39 @@ impl BtWindApp {
                 main_rect,
                 id,
                 "正在迁移位置…",
+                Some(Icon::Loader),
+                ButtonKind::Secondary,
+                false,
+            );
+        } else if task.is_verifying() {
+            let id = ui.scope_id().with(("details_verifying", task.info_hash.as_str()));
+            let _ = widgets::button_at(
+                ui,
+                main_rect,
+                id,
+                "正在校验文件…",
+                Some(Icon::Loader),
+                ButtonKind::Secondary,
+                false,
+            );
+        } else if task.is_updating() {
+            let id = ui.scope_id().with(("details_updating", task.info_hash.as_str()));
+            let _ = widgets::button_at(
+                ui,
+                main_rect,
+                id,
+                "正在更新下载…",
+                Some(Icon::Loader),
+                ButtonKind::Secondary,
+                false,
+            );
+        } else if task.verify.is_repairing() && task.status.is_active() {
+            let id = ui.scope_id().with(("details_repairing", task.info_hash.as_str()));
+            let _ = widgets::button_at(
+                ui,
+                main_rect,
+                id,
+                "正在重新下载损坏文件…",
                 Some(Icon::Loader),
                 ButtonKind::Secondary,
                 false,
@@ -778,6 +1167,7 @@ impl BtWindApp {
             }
         }
 
+        let can_delete = !task.is_operating();
         let del_id = ui.scope_id().with(("details_delete", task.info_hash.as_str()));
         if widgets::button_at(
             ui,
@@ -786,10 +1176,10 @@ impl BtWindApp {
             "删除任务",
             Some(Icon::Trash),
             ButtonKind::DangerGhost,
-            !task.migrating,
+            can_delete,
         )
         .clicked()
-            && !task.migrating
+            && can_delete
         {
             self.request_delete(task);
         }

@@ -1,7 +1,9 @@
 use crate::{
-    engine::{EngineEvent, FileView, TaskKind, TaskStatus, TaskView},
+    engine::{EngineEvent, FileView, TaskKind, TaskStatus, TaskView, UpdateState, VerifyState},
     settings::{APP_VERSION, Settings},
-    util::{move_path_blocking, unique_file_path},
+    util::{
+        format_bytes, move_path_blocking, sha256_file_blocking, unique_file_path, unix_now,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
@@ -52,6 +54,14 @@ pub(crate) struct HttpRecord {
     pub paused: bool,
     pub completed: bool,
     pub error: Option<String>,
+    /// 下载完成时记录的 SHA-256，用于后续校验文件是否损坏。
+    #[serde(default)]
+    pub sha256: Option<String>,
+    /// 服务器版本标识，用于检查直链是否有更新。
+    #[serde(default)]
+    pub etag: Option<String>,
+    #[serde(default)]
+    pub last_modified: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +69,20 @@ enum HttpPhase {
     Downloading,
     Paused,
     Completed,
+    Verifying,
+    Updating,
     Error(String),
+}
+
+pub(crate) struct HttpVerifyOutcome {
+    pub passed: bool,
+    pub baseline_recorded: bool,
+}
+
+pub(crate) struct HttpUpdateOutcome {
+    pub available: bool,
+    pub name: String,
+    pub reason: String,
 }
 
 struct HttpTask {
@@ -69,6 +92,10 @@ struct HttpTask {
     total: AtomicU64,
     speed_bps: AtomicU64,
     phase: Mutex<HttpPhase>,
+    verify: Mutex<VerifyState>,
+    update: Mutex<UpdateState>,
+    /// 检查更新发现新版本时的状态快照，更新失败后恢复以便用户重试。
+    last_available_update: Mutex<Option<UpdateState>>,
     cancel: Mutex<Option<CancellationToken>>,
     join: Mutex<Option<JoinHandle<()>>>,
     /// 每次启动下载循环递增；旧循环发现序号变化后不再写状态。
@@ -96,6 +123,9 @@ impl HttpTask {
             total: AtomicU64::new(total),
             speed_bps: AtomicU64::new(0),
             phase: Mutex::new(phase),
+            verify: Mutex::new(VerifyState::NotChecked),
+            update: Mutex::new(UpdateState::Idle),
+            last_available_update: Mutex::new(None),
             cancel: Mutex::new(None),
             join: Mutex::new(None),
             run_seq: AtomicU64::new(0),
@@ -107,15 +137,17 @@ impl HttpTask {
     }
 
     fn view(&self) -> TaskView {
-        let (rec, phase, downloaded, total, speed) = {
+        let (rec, phase, downloaded, total, speed, verify, update) = {
             let rec = lock(&self.record).clone();
             let phase = lock(&self.phase).clone();
+            let verify = lock(&self.verify).clone();
+            let update = lock(&self.update).clone();
             let downloaded = self.downloaded.load(Ordering::Relaxed);
             let total = self.total.load(Ordering::Relaxed);
             let speed = self.speed_bps.load(Ordering::Relaxed);
-            (rec, phase, downloaded, total, speed)
+            (rec, phase, downloaded, total, speed, verify, update)
         };
-        let finished = rec.completed || matches!(phase, HttpPhase::Completed);
+        let finished = matches!(phase, HttpPhase::Completed) && rec.completed;
         let progress_bytes = if total > 0 {
             downloaded.min(total)
         } else {
@@ -132,18 +164,19 @@ impl HttpTask {
             HttpPhase::Downloading => TaskStatus::Downloading,
             HttpPhase::Paused => TaskStatus::Paused,
             HttpPhase::Completed => TaskStatus::Completed,
+            HttpPhase::Verifying | HttpPhase::Updating => TaskStatus::Completed,
             HttpPhase::Error(message) => TaskStatus::Error(message.clone()),
         };
         let error = match &phase {
             HttpPhase::Error(message) => Some(message.clone()),
             _ => rec.error.clone(),
         };
-        let download_bps = if matches!(phase, HttpPhase::Downloading) {
+        let download_bps = if matches!(phase, HttpPhase::Downloading | HttpPhase::Updating) {
             speed
         } else {
             0
         };
-        let eta_secs = if matches!(phase, HttpPhase::Downloading)
+        let eta_secs = if matches!(phase, HttpPhase::Downloading | HttpPhase::Updating)
             && total > downloaded
             && download_bps > 0
         {
@@ -187,6 +220,8 @@ impl HttpTask {
             url: rec.url.clone(),
             is_multi_file: false,
             migrating: false,
+            verify,
+            update,
         }
     }
 }
@@ -324,6 +359,9 @@ impl HttpManager {
                 HttpPhase::Paused => return Ok(()),
                 HttpPhase::Completed => bail!("任务已完成，无需暂停"),
                 HttpPhase::Error(_) => return Ok(()),
+                HttpPhase::Verifying | HttpPhase::Updating => {
+                    bail!("任务正在校验或更新，请稍候")
+                }
                 HttpPhase::Downloading => {}
             }
         }
@@ -354,7 +392,25 @@ impl HttpManager {
             match phase {
                 HttpPhase::Completed => bail!("任务已完成"),
                 HttpPhase::Downloading => return Ok(()),
+                HttpPhase::Verifying | HttpPhase::Updating => {
+                    bail!("任务正在校验或更新，请稍候")
+                }
                 HttpPhase::Paused | HttpPhase::Error(_) => {}
+            }
+        }
+        // 校验失败后的重新下载：恢复「修复中」状态，成功后会自动转为校验通过。
+        {
+            let mut verify = lock(&task.verify);
+            if let VerifyState::Failed {
+                failed_files,
+                failed_bytes,
+                ..
+            } = verify.clone()
+            {
+                *verify = VerifyState::Repairing {
+                    failed_files,
+                    failed_bytes,
+                };
             }
         }
         {
@@ -376,6 +432,12 @@ impl HttpManager {
         let task = self
             .find(info_hash)
             .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        if matches!(
+            lock(&task.phase).clone(),
+            HttpPhase::Verifying | HttpPhase::Updating
+        ) {
+            bail!("任务正在校验或更新，请稍候");
+        }
         stop_task_loop(&task).await;
         let was_running = !task.record_is_completed();
         if delete_files {
@@ -416,6 +478,9 @@ impl HttpManager {
         let task = self
             .find(info_hash)
             .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
+            bail!("仅支持迁移已下载完成的任务");
+        }
         let (name, source) = {
             let rec = lock(&task.record);
             if !rec.completed {
@@ -453,6 +518,320 @@ impl HttpManager {
         }
         self.persist();
         Ok((name, destination, true))
+    }
+
+    /// 校验已完成直链文件的 SHA-256。首次校验若没有历史摘要，则记录当前文件摘要作为基线。
+    pub(crate) async fn verify_task(&self, info_hash: &str) -> Result<HttpVerifyOutcome> {
+        let task = self
+            .find(info_hash)
+            .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
+            bail!("仅支持校验已下载完成的任务");
+        }
+        let previous_verify = lock(&task.verify).clone();
+        if previous_verify.is_checking() || previous_verify.is_repairing() {
+            bail!("任务正在校验或修复，请稍候");
+        }
+        let update_busy = {
+            let state = lock(&task.update);
+            state.is_checking() || state.is_updating()
+        };
+        if update_busy {
+            bail!("任务正在检查更新或下载更新，请稍候");
+        }
+        let (file_path, name, expected_sha, recorded_total) = {
+            let rec = lock(&task.record);
+            if !rec.completed {
+                bail!("仅支持校验已下载完成的任务");
+            }
+            (
+                rec.file_path.clone(),
+                rec.name.clone(),
+                rec.sha256.clone(),
+                rec.total_bytes,
+            )
+        };
+        let file_name = file_path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| name.clone());
+        let meta = tokio::fs::metadata(&file_path).await.ok().filter(|m| m.is_file());
+        let file_len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let display_total = if file_len > 0 { file_len } else { recorded_total };
+        {
+            *lock(&task.verify) = VerifyState::Checking;
+            *lock(&task.phase) = HttpPhase::Verifying;
+            task.speed_bps.store(0, Ordering::Relaxed);
+            task.total.store(display_total, Ordering::Relaxed);
+            task.downloaded.store(0, Ordering::Relaxed);
+        }
+        if meta.is_none() {
+            let state = VerifyState::Failed {
+                failed_files: Arc::new(vec![file_name.clone()]),
+                failed_bytes: recorded_total,
+                checked_at: unix_now(),
+            };
+            *lock(&task.verify) = state;
+            *lock(&task.phase) = HttpPhase::Completed;
+            task.total.store(recorded_total, Ordering::Relaxed);
+            task.downloaded.store(recorded_total, Ordering::Relaxed);
+            return Ok(HttpVerifyOutcome {
+                passed: false,
+                baseline_recorded: false,
+            });
+        }
+
+        let task_for_hash = task.clone();
+        let path_for_hash = file_path.clone();
+        let hash_result = tokio::task::spawn_blocking(move || {
+            let task_ref = task_for_hash;
+            sha256_file_blocking(&path_for_hash, move |done| {
+                let shown = if display_total > 0 {
+                    done.min(display_total)
+                } else {
+                    done
+                };
+                task_ref.downloaded.store(shown, Ordering::Relaxed);
+            })
+        })
+        .await;
+        let digest = match hash_result {
+            Ok(Ok(digest)) => digest,
+            Ok(Err(err)) => {
+                *lock(&task.verify) = previous_verify;
+                *lock(&task.phase) = HttpPhase::Completed;
+                task.total.store(recorded_total, Ordering::Relaxed);
+                task.downloaded.store(recorded_total, Ordering::Relaxed);
+                return Err(err);
+            }
+            Err(err) => {
+                *lock(&task.verify) = previous_verify;
+                *lock(&task.phase) = HttpPhase::Completed;
+                task.total.store(recorded_total, Ordering::Relaxed);
+                task.downloaded.store(recorded_total, Ordering::Relaxed);
+                bail!("校验线程异常：{err}");
+            }
+        };
+
+        let baseline_recorded = expected_sha.is_none();
+        let passed = expected_sha
+            .as_deref()
+            .map(|expected| expected.eq_ignore_ascii_case(&digest))
+            .unwrap_or(true);
+        let now = unix_now();
+        let failed_files = if passed {
+            Vec::new()
+        } else {
+            vec![file_name]
+        };
+        let failed_bytes = if passed { 0 } else { file_len };
+        let state = if passed {
+            VerifyState::Passed { checked_at: now }
+        } else {
+            VerifyState::Failed {
+                failed_files: Arc::new(failed_files.clone()),
+                failed_bytes,
+                checked_at: now,
+            }
+        };
+        {
+            let mut rec = lock(&task.record);
+            if baseline_recorded {
+                rec.sha256 = Some(digest);
+            }
+            if rec.total_bytes != file_len {
+                rec.total_bytes = file_len;
+                rec.downloaded_bytes = file_len;
+            }
+        }
+        {
+            *lock(&task.verify) = state;
+            *lock(&task.phase) = HttpPhase::Completed;
+            task.total.store(file_len, Ordering::Relaxed);
+            task.downloaded.store(file_len, Ordering::Relaxed);
+        }
+        self.persist();
+        Ok(HttpVerifyOutcome {
+            passed,
+            baseline_recorded,
+        })
+    }
+
+    /// 对校验失败的直链任务重新下载完整文件。
+    pub(crate) async fn redownload_task(self: &Arc<Self>, info_hash: &str) -> Result<()> {
+        let task = self
+            .find(info_hash)
+            .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
+            bail!("仅支持重新下载已完成任务中校验失败的文件");
+        }
+        let (failed_files, failed_bytes) = match lock(&task.verify).clone() {
+            VerifyState::Failed {
+                failed_files,
+                failed_bytes,
+                ..
+            } => (failed_files, failed_bytes),
+            _ => bail!("文件校验通过，无需重新下载"),
+        };
+        let (file_path, total) = {
+            let rec = lock(&task.record);
+            if !rec.completed {
+                bail!("仅支持重新下载已完成任务中校验失败的文件");
+            }
+            (rec.file_path.clone(), rec.total_bytes)
+        };
+        truncate_file(&file_path).await?;
+        *lock(&task.verify) = VerifyState::Repairing {
+            failed_files,
+            failed_bytes,
+        };
+        *lock(&task.phase) = HttpPhase::Downloading;
+        task.downloaded.store(0, Ordering::Relaxed);
+        task.total.store(total, Ordering::Relaxed);
+        task.speed_bps.store(0, Ordering::Relaxed);
+        {
+            let mut rec = lock(&task.record);
+            rec.completed = false;
+            rec.paused = false;
+            rec.error = None;
+            rec.downloaded_bytes = 0;
+            rec.total_bytes = total;
+        }
+        self.persist();
+        start_download(self, &task);
+        Ok(())
+    }
+
+    /// 向服务器探测已完成直链任务是否有新版本。
+    pub(crate) async fn check_update_task(&self, info_hash: &str) -> Result<HttpUpdateOutcome> {
+        let task = self
+            .find(info_hash)
+            .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
+            bail!("仅支持检查已下载完成任务的更新");
+        }
+        if lock(&task.update).is_updating() {
+            bail!("任务正在下载更新，请稍候");
+        }
+        if lock(&task.update).is_checking() {
+            bail!("任务正在检查更新，请稍候");
+        }
+        *lock(&task.update) = UpdateState::Checking;
+        *lock(&task.last_available_update) = None;
+        let (url, name, old_total, old_etag, old_last_modified, file_path) = {
+            let rec = lock(&task.record);
+            (
+                rec.url.clone(),
+                rec.name.clone(),
+                rec.total_bytes,
+                rec.etag.clone(),
+                rec.last_modified.clone(),
+                rec.file_path.clone(),
+            )
+        };
+        let probe = match probe_url(self, &url).await {
+            Ok(probe) => probe,
+            Err(err) => {
+                let message = format!("{err:#}");
+                *lock(&task.update) = UpdateState::Failed {
+                    message: message.clone(),
+                };
+                return Err(anyhow!(message));
+            }
+        };
+        let disk_len = tokio::fs::metadata(&file_path)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let old_size = if old_total > 0 { old_total } else { disk_len };
+        let new_size = probe.total_bytes;
+        let etag_changed = match (&old_etag, &probe.etag) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let lm_changed = match (&old_last_modified, &probe.last_modified) {
+            (Some(a), Some(b)) => !a.eq_ignore_ascii_case(b),
+            _ => false,
+        };
+        let size_changed = old_size > 0 && new_size > 0 && old_size != new_size;
+        let (available, reason) = if etag_changed {
+            (true, "服务器文件版本标识（ETag）已变化".to_string())
+        } else if lm_changed {
+            (true, "服务器文件修改时间已变化".to_string())
+        } else if size_changed {
+            (
+                true,
+                format!(
+                    "文件大小已变化：{} → {}",
+                    format_bytes(old_size),
+                    format_bytes(new_size)
+                ),
+            )
+        } else if old_size > 0 && new_size > 0 {
+            let detail = if old_etag.is_some() && probe.etag.is_some() {
+                "ETag 与文件大小均未变化"
+            } else if old_last_modified.is_some() && probe.last_modified.is_some() {
+                "修改时间与文件大小均未变化"
+            } else {
+                "文件大小未变化（服务器未提供 ETag / 修改时间）"
+            };
+            (false, detail.to_string())
+        } else {
+            (false, "服务器未提供可用于比较的文件信息".to_string())
+        };
+        let now = unix_now();
+        if available {
+            let state = UpdateState::Available {
+                checked_at: now,
+                old_size,
+                new_size,
+                reason: reason.clone(),
+            };
+            *lock(&task.last_available_update) = Some(state.clone());
+            *lock(&task.update) = state;
+        } else {
+            {
+                let mut rec = lock(&task.record);
+                if rec.etag.is_none() && probe.etag.is_some() {
+                    rec.etag = probe.etag.clone();
+                }
+                if rec.last_modified.is_none() && probe.last_modified.is_some() {
+                    rec.last_modified = probe.last_modified.clone();
+                }
+            }
+            *lock(&task.update) = UpdateState::UpToDate {
+                checked_at: now,
+                summary: reason.clone(),
+            };
+            self.persist();
+        }
+        Ok(HttpUpdateOutcome {
+            available,
+            name,
+            reason,
+        })
+    }
+
+    /// 启动已发现新版本的直链更新下载（旧文件在更新完成前保持不动）。
+    pub(crate) async fn start_update_task(self: &Arc<Self>, info_hash: &str) -> Result<()> {
+        let task = self
+            .find(info_hash)
+            .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
+            bail!("仅支持更新已下载完成的任务");
+        }
+        let new_size = match lock(&task.update).clone() {
+            UpdateState::Available { new_size, .. } => new_size,
+            UpdateState::Updating => bail!("任务正在下载更新，请稍候"),
+            _ => bail!("请先检查更新并确认存在新版本"),
+        };
+        *lock(&task.update) = UpdateState::Updating;
+        *lock(&task.phase) = HttpPhase::Updating;
+        task.downloaded.store(0, Ordering::Relaxed);
+        task.total.store(new_size, Ordering::Relaxed);
+        task.speed_bps.store(0, Ordering::Relaxed);
+        start_update(self, &task);
+        Ok(())
     }
 }
 
@@ -523,6 +902,9 @@ async fn run_download(
                 task.total.store(total, Ordering::Relaxed);
             }
             task.speed_bps.store(0, Ordering::Relaxed);
+            let was_repairing = matches!(&*lock(&task.verify), VerifyState::Repairing { .. });
+            let file_path = lock(&task.record).file_path.clone();
+            let sha256 = compute_sha256(file_path).await.ok();
             let name = {
                 let mut rec = lock(&task.record);
                 rec.total_bytes = total;
@@ -530,16 +912,25 @@ async fn run_download(
                 rec.completed = true;
                 rec.paused = false;
                 rec.error = None;
+                if let Some(sha) = sha256 {
+                    rec.sha256 = Some(sha);
+                }
                 rec.name.clone()
             };
             {
                 let mut phase = lock(&task.phase);
                 *phase = HttpPhase::Completed;
             }
+            *lock(&task.verify) = VerifyState::Passed {
+                checked_at: unix_now(),
+            };
             manager.persist();
-            let _ = manager.events_tx.send(EngineEvent::Notice {
-                message: format!("下载完成：{name}"),
-            });
+            let message = if was_repairing {
+                format!("重新下载完成：{name}，损坏文件已修复")
+            } else {
+                format!("下载完成：{name}")
+            };
+            let _ = manager.events_tx.send(EngineEvent::Notice { message });
         }
         Err(err) => {
             task.speed_bps.store(0, Ordering::Relaxed);
@@ -553,12 +944,314 @@ async fn run_download(
                 rec.completed = false;
             }
             {
+                let mut verify = lock(&task.verify);
+                if let VerifyState::Repairing {
+                    failed_files,
+                    failed_bytes,
+                } = verify.clone()
+                {
+                    *verify = VerifyState::Failed {
+                        failed_files,
+                        failed_bytes,
+                        checked_at: unix_now(),
+                    };
+                }
+            }
+            {
                 let mut phase = lock(&task.phase);
                 *phase = HttpPhase::Error(message);
             }
             manager.persist();
         }
     }
+}
+
+async fn compute_sha256(path: PathBuf) -> Result<String> {
+    tokio::task::spawn_blocking(move || sha256_file_blocking(&path, |_| {}))
+        .await
+        .map_err(|err| anyhow!("校验线程异常：{err}"))?
+}
+
+fn start_update(manager: &Arc<HttpManager>, task: &Arc<HttpTask>) {
+    let token = CancellationToken::new();
+    {
+        let mut cancel = lock(&task.cancel);
+        if let Some(old) = cancel.take() {
+            old.cancel();
+        }
+        *cancel = Some(token.clone());
+    }
+    let seq = task.run_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    let manager = manager.clone();
+    let run_task = task.clone();
+    let run_token = token.clone();
+    let handle = tokio::spawn(async move {
+        run_update(manager, run_task, run_token, seq).await;
+    });
+    *lock(&task.join) = Some(handle);
+}
+
+fn update_temp_path(file_path: &Path) -> PathBuf {
+    let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = file_path
+        .file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    parent.join(format!(".{file_name}.btwind-update"))
+}
+
+fn fail_update(manager: &HttpManager, task: &HttpTask, message: String) {
+    let (old_downloaded, old_total) = {
+        let rec = lock(&task.record);
+        (rec.downloaded_bytes, rec.total_bytes)
+    };
+    task.downloaded.store(old_downloaded, Ordering::Relaxed);
+    task.total.store(old_total, Ordering::Relaxed);
+    task.speed_bps.store(0, Ordering::Relaxed);
+    *lock(&task.phase) = HttpPhase::Completed;
+    let restored = lock(&task.last_available_update).clone();
+    *lock(&task.update) = restored.unwrap_or(UpdateState::Failed {
+        message: message.clone(),
+    });
+    let _ = manager.events_tx.send(EngineEvent::ActionFailed {
+        action: "更新下载".to_string(),
+        message,
+    });
+}
+
+fn replace_file_blocking(temp: &Path, dest: &Path) -> Result<()> {
+    match fs::rename(temp, dest) {
+        Ok(()) => Ok(()),
+        Err(first_err) => {
+            let backup = dest.with_file_name(format!(
+                ".{}.btwind-old",
+                dest.file_name()
+                    .map(|name| name.to_string_lossy().to_string())
+                    .unwrap_or_else(|| "download".to_string())
+            ));
+            let _ = fs::remove_file(&backup);
+            let moved_old = dest.exists() && fs::rename(dest, &backup).is_ok();
+            match fs::rename(temp, dest) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(err) => {
+                    if moved_old {
+                        let _ = fs::rename(&backup, dest);
+                    }
+                    Err(anyhow!(
+                        "替换旧文件失败：{err}（直接覆盖失败：{first_err}）"
+                    ))
+                }
+            }
+        }
+    }
+}
+
+async fn run_update(
+    manager: Arc<HttpManager>,
+    task: Arc<HttpTask>,
+    token: CancellationToken,
+    seq: u64,
+) {
+    let (url, file_path) = {
+        let rec = lock(&task.record);
+        (rec.url.clone(), rec.file_path.clone())
+    };
+    let temp_path = update_temp_path(&file_path);
+    let result = update_transfer_loop(&manager, &task, &token, seq, &url, &temp_path).await;
+    if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        return;
+    }
+    let (downloaded, total, etag, last_modified) = match result {
+        Ok(done) => done,
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&temp_path).await;
+            fail_update(&manager, &task, format!("{err:#}"));
+            return;
+        }
+    };
+    let sha256 = compute_sha256(temp_path.clone()).await.ok();
+    let temp_for_replace = temp_path.clone();
+    let dest_for_replace = file_path.clone();
+    let replaced = tokio::task::spawn_blocking(move || {
+        replace_file_blocking(&temp_for_replace, &dest_for_replace)
+    })
+    .await;
+    let replaced = match replaced {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err),
+        Err(err) => Err(anyhow!("更新文件替换线程异常：{err}")),
+    };
+    if let Err(err) = replaced {
+        let _ = tokio::fs::remove_file(&temp_path).await;
+        fail_update(&manager, &task, format!("{err:#}"));
+        return;
+    }
+    let now = unix_now();
+    let name = {
+        let mut rec = lock(&task.record);
+        rec.total_bytes = total;
+        rec.downloaded_bytes = downloaded;
+        rec.completed = true;
+        rec.paused = false;
+        rec.error = None;
+        if let Some(sha) = sha256 {
+            rec.sha256 = Some(sha);
+        }
+        if etag.is_some() {
+            rec.etag = etag;
+        }
+        if last_modified.is_some() {
+            rec.last_modified = last_modified;
+        }
+        rec.name.clone()
+    };
+    task.total.store(total, Ordering::Relaxed);
+    task.downloaded.store(downloaded, Ordering::Relaxed);
+    task.speed_bps.store(0, Ordering::Relaxed);
+    *lock(&task.phase) = HttpPhase::Completed;
+    *lock(&task.verify) = VerifyState::Passed { checked_at: now };
+    *lock(&task.update) = UpdateState::UpToDate {
+        checked_at: now,
+        summary: "已更新到最新版本".to_string(),
+    };
+    *lock(&task.last_available_update) = None;
+    manager.persist();
+    let _ = manager.events_tx.send(EngineEvent::Notice {
+        message: format!("更新完成：{name} 已更新到最新版本"),
+    });
+}
+
+async fn update_transfer_loop(
+    manager: &Arc<HttpManager>,
+    task: &Arc<HttpTask>,
+    token: &CancellationToken,
+    seq: u64,
+    url: &str,
+    temp_path: &Path,
+) -> Result<(u64, u64, Option<String>, Option<String>)> {
+    if let Some(parent) = temp_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("无法创建保存目录 {}", parent.display()))?;
+    }
+    let _ = tokio::fs::remove_file(temp_path).await;
+    let response = tokio::select! {
+        _ = token.cancelled() => bail!("已取消"),
+        res = tokio::time::timeout(RESPONSE_TIMEOUT, manager.client.get(url).send()) => match res {
+            Err(_) => bail!("连接更新服务器超时"),
+            Ok(Err(err)) => bail!("请求更新地址失败：{err}"),
+            Ok(Ok(resp)) => resp,
+        },
+    };
+    let status = response.status();
+    if !status.is_success() {
+        bail!(
+            "更新服务器返回错误：HTTP {}{}",
+            status.as_u16(),
+            status
+                .canonical_reason()
+                .map(|reason| format!(" {reason}"))
+                .unwrap_or_default()
+        );
+    }
+    let headers = response.headers().clone();
+    let etag = header_string(&headers, "etag");
+    let last_modified = header_string(&headers, "last-modified");
+    let header_total = header_u64(&headers, CONTENT_LENGTH).unwrap_or(0);
+    let pending_total = task.total.load(Ordering::Relaxed);
+    let total = if header_total > 0 {
+        header_total
+    } else {
+        pending_total
+    };
+    task.total.store(total, Ordering::Relaxed);
+    task.downloaded.store(0, Ordering::Relaxed);
+
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(temp_path)
+        .await
+        .with_context(|| format!("无法创建更新临时文件 {}", temp_path.display()))?;
+    let mut stream = response.bytes_stream();
+    let mut downloaded = 0u64;
+    let mut window_start = Instant::now();
+    let mut window_bytes = 0u64;
+    let mut speed_start = Instant::now();
+    let mut speed_bytes = 0u64;
+    loop {
+        let next = tokio::select! {
+            _ = token.cancelled() => bail!("已取消"),
+            res = tokio::time::timeout(READ_TIMEOUT, stream.next()) => res,
+        };
+        let data = match next {
+            Err(_) => bail!("读取更新数据超时（90 秒没有收到新数据）"),
+            Ok(None) => break,
+            Ok(Some(Err(err))) => bail!("更新连接中断：{err}"),
+            Ok(Some(Ok(bytes))) => bytes,
+        };
+        if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
+            bail!("已取消");
+        }
+        if data.is_empty() {
+            continue;
+        }
+        file.write_all(&data)
+            .await
+            .context("写入更新临时文件失败（磁盘空间不足或文件被占用）")?;
+        downloaded += data.len() as u64;
+        task.downloaded.store(downloaded, Ordering::Relaxed);
+        let now = Instant::now();
+        if now.duration_since(speed_start) >= Duration::from_millis(500) {
+            let secs = now.duration_since(speed_start).as_secs_f64().max(0.001);
+            let bps = (downloaded.saturating_sub(speed_bytes) as f64 / secs) as u64;
+            task.speed_bps.store(bps, Ordering::Relaxed);
+            speed_start = now;
+            speed_bytes = downloaded;
+        }
+        let limit_kib = manager
+            .settings
+            .read()
+            .map(|settings| settings.download_limit_kib)
+            .unwrap_or(0);
+        if limit_kib > 0 {
+            if window_start.elapsed() >= Duration::from_secs(1) {
+                window_start = Instant::now();
+                window_bytes = 0;
+            }
+            window_bytes += data.len() as u64;
+            let limit_bps = (limit_kib.saturating_mul(1024)).max(1) as f64;
+            let expected = Duration::from_secs_f64(window_bytes as f64 / limit_bps);
+            let elapsed = window_start.elapsed();
+            if expected > elapsed {
+                let wait = expected - elapsed;
+                tokio::select! {
+                    _ = token.cancelled() => bail!("已取消"),
+                    _ = tokio::time::sleep(wait) => {}
+                }
+            }
+        }
+    }
+    file.flush()
+        .await
+        .context("保存更新临时文件失败（磁盘空间不足或文件被占用）")?;
+    drop(file);
+    if total > 0 && downloaded < total {
+        bail!(
+            "更新下载未完成：连接提前关闭（已下载 {} / {} 字节）",
+            downloaded,
+            total
+        );
+    }
+    let total = if total == 0 { downloaded } else { total };
+    task.downloaded.store(downloaded, Ordering::Relaxed);
+    task.total.store(total, Ordering::Relaxed);
+    Ok((downloaded, total, etag, last_modified))
 }
 
 async fn transfer_loop(
@@ -836,6 +1529,14 @@ fn header_u64(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<
         .and_then(|value| value.trim().parse::<u64>().ok())
 }
 
+fn header_string(headers: &HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
 /// 解析 `bytes start-end/total` 中的起始位置与总大小。
 fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
     let rest = value.trim().strip_prefix("bytes ")?;
@@ -853,6 +1554,8 @@ fn parse_content_range(value: &str) -> Option<(u64, Option<u64>)> {
 struct ProbeInfo {
     file_name: String,
     total_bytes: u64,
+    etag: Option<String>,
+    last_modified: Option<String>,
 }
 
 async fn probe_url(manager: &HttpManager, url: &str) -> Result<ProbeInfo> {
@@ -879,6 +1582,8 @@ async fn probe_url(manager: &HttpManager, url: &str) -> Result<ProbeInfo> {
                 return Ok(ProbeInfo {
                     file_name: filename_from_headers(&headers, &final_url),
                     total_bytes: total,
+                    etag: header_string(&headers, "etag"),
+                    last_modified: header_string(&headers, "last-modified"),
                 });
             }
             let headers = response.headers().clone();
@@ -887,6 +1592,8 @@ async fn probe_url(manager: &HttpManager, url: &str) -> Result<ProbeInfo> {
             return Ok(ProbeInfo {
                 file_name: filename_from_headers(&headers, &final_url),
                 total_bytes: total,
+                etag: header_string(&headers, "etag"),
+                last_modified: header_string(&headers, "last-modified"),
             });
         }
         Ok(Ok(response)) => {
@@ -953,6 +1660,8 @@ async fn probe_url(manager: &HttpManager, url: &str) -> Result<ProbeInfo> {
     Ok(ProbeInfo {
         file_name: filename_from_headers(&headers, &final_url),
         total_bytes: total,
+        etag: header_string(&headers, "etag"),
+        last_modified: header_string(&headers, "last-modified"),
     })
 }
 
@@ -1021,6 +1730,9 @@ pub(crate) async fn add_http_task(
         paused,
         completed: false,
         error: None,
+        sha256: None,
+        etag: probe.etag,
+        last_modified: probe.last_modified,
     };
     let task = Arc::new(HttpTask::from_record(record));
     lock(&manager.tasks).push(task.clone());

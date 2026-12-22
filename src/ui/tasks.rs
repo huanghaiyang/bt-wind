@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use bt_wind::{
-    TaskKind, TaskStatus, TaskView,
+    TaskKind, TaskStatus, TaskView, UpdateState, VerifyState,
     util::{format_bytes, format_eta, format_speed, percent_text},
 };
 
@@ -98,11 +98,79 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
             spinner: true,
         };
     }
+    if task.is_verifying() {
+        return StatusStyle {
+            label: "校验中",
+            fg: theme::AMBER_TEXT,
+            bg: theme::AMBER_SOFT,
+            accent: theme::AMBER,
+            soft: theme::AMBER_SOFT,
+            icon: Icon::Loader,
+            spinner: true,
+        };
+    }
+    if task.is_updating() {
+        return StatusStyle {
+            label: "更新中",
+            fg: theme::PRIMARY_TEXT,
+            bg: theme::PRIMARY_SOFT,
+            accent: theme::PRIMARY,
+            soft: theme::PRIMARY_SOFT,
+            icon: Icon::Loader,
+            spinner: true,
+        };
+    }
+    if task.is_checking_update() {
+        return StatusStyle {
+            label: "检查中",
+            fg: theme::AMBER_TEXT,
+            bg: theme::AMBER_SOFT,
+            accent: theme::AMBER,
+            soft: theme::AMBER_SOFT,
+            icon: Icon::Loader,
+            spinner: true,
+        };
+    }
+    if task.verify.is_repairing() && task.status.is_active() {
+        return StatusStyle {
+            label: "修复中",
+            fg: theme::PRIMARY_TEXT,
+            bg: theme::PRIMARY_SOFT,
+            accent: theme::PRIMARY,
+            soft: theme::PRIMARY_SOFT,
+            icon: Icon::Loader,
+            spinner: true,
+        };
+    }
+    if task.status.is_completed() && task.verify.is_failed() {
+        return StatusStyle {
+            label: "校验失败",
+            fg: theme::RED,
+            bg: theme::RED_SOFT,
+            accent: theme::RED,
+            soft: theme::RED_SOFT,
+            icon: Icon::Alert,
+            spinner: false,
+        };
+    }
+    if task.status.is_completed() && matches!(task.update, UpdateState::Available { .. }) {
+        return StatusStyle {
+            label: "有新版本",
+            fg: theme::PRIMARY_TEXT,
+            bg: theme::PRIMARY_SOFT,
+            accent: theme::PRIMARY,
+            soft: theme::PRIMARY_SOFT,
+            icon: Icon::Download,
+            spinner: false,
+        };
+    }
     status_style(&task.status)
 }
 
 pub(crate) fn task_percent_text(task: &TaskView) -> String {
-    if task.finished {
+    if task.is_verifying() || task.is_updating() {
+        percent_text(task.progress, false)
+    } else if task.finished {
         "100%".to_string()
     } else if task.kind == TaskKind::Http && task.total_bytes == 0 {
         "—".to_string()
@@ -644,7 +712,7 @@ impl BtWindApp {
         } else {
             3
         };
-        let actions_enabled = !task.migrating;
+        let actions_enabled = !task.is_operating();
         let actions_w = action_count as f32 * action_size + (action_count as f32 - 1.0) * action_gap;
         let actions_left = card.right() - 14.0 - actions_w;
         let actions_y = card.center().y - action_size * 0.5;
@@ -653,8 +721,9 @@ impl BtWindApp {
         let content_right = actions_left - 12.0;
         let content_w = (content_right - content_left).max(120.0);
 
-        let completed = task.status.is_completed();
-        let title_y = card.top() + if completed { 22.0 } else { 17.0 };
+        let show_progress = task.shows_progress();
+        let dense_completed = task.status.is_completed() && !show_progress;
+        let title_y = card.top() + if dense_completed { 22.0 } else { 17.0 };
 
         // 标题 + 状态徽标
         let badge_font = theme::bold_font(11.5);
@@ -681,8 +750,8 @@ impl BtWindApp {
             theme::TEXT,
         );
 
-        // 进度条 + 百分比：已完成任务不再绘制进度条，避免与「已完成」状态重复。
-        if !completed {
+        // 进度条 + 百分比：已完成任务不再绘制进度条；校验 / 更新期间继续显示进度。
+        if show_progress {
             let bar_y = card.top() + 46.0;
             let percent_font = theme::bold_font(13.0);
             painter.text(
@@ -698,7 +767,9 @@ impl BtWindApp {
                     pos2(content_left, bar_y - 3.0),
                     pos2(bar_right, bar_y + 3.0),
                 );
-                let animated = matches!(task.status, TaskStatus::Downloading) && !task.finished;
+                let animated = matches!(task.status, TaskStatus::Downloading) && !task.finished
+                    || task.is_verifying()
+                    || task.is_updating();
                 let phase = if animated {
                     Some(ui.input(|i| i.time) as f32)
                 } else {
@@ -746,7 +817,7 @@ impl BtWindApp {
         } else {
             "等待获取文件列表…".to_string()
         };
-        let meta_y = card.top() + if completed { 53.0 } else { 68.0 };
+        let meta_y = card.top() + if dense_completed { 53.0 } else { 68.0 };
         painter.text(
             pos2(content_left, meta_y),
             Align2::LEFT_CENTER,
@@ -756,7 +827,7 @@ impl BtWindApp {
         );
 
         // 底部状态与速度行
-        let bottom_y = card.top() + if completed { 79.0 } else { 91.0 };
+        let bottom_y = card.top() + if dense_completed { 79.0 } else { 91.0 };
         paint_task_summary(painter, task, content_left, content_right, bottom_y);
 
         // 操作按钮
@@ -834,8 +905,8 @@ impl BtWindApp {
         {
             let rect = Rect::from_min_size(pos2(x, actions_y), vec2(action_size, action_size));
             let id = ui.scope_id().with(("task_action", task.info_hash.as_str(), "folder"));
-            let tip = if task.migrating {
-                "正在迁移位置"
+            let tip = if task.is_operating() {
+                "任务正在处理中"
             } else {
                 "打开所在文件夹"
             };
@@ -884,7 +955,7 @@ impl BtWindApp {
         if row_response.clicked() && !action_clicked && !pointer_in_actions {
             self.selected_hash = Some(task.info_hash.clone());
         }
-        if row_response.double_clicked() && task.status.is_completed() && !task.migrating {
+        if row_response.double_clicked() && task.status.is_completed() && !task.is_operating() {
             self.open_task_folder(task);
         }
     }
@@ -1140,6 +1211,88 @@ fn paint_task_summary(
             ),
             bold,
             theme::PURPLE,
+        );
+        return;
+    }
+    if task.is_verifying() {
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(
+                painter,
+                "正在校验文件完整性，请稍候…",
+                bold.clone(),
+                right - left,
+            ),
+            bold,
+            theme::AMBER_TEXT,
+        );
+        return;
+    }
+    if task.is_checking_update() {
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(
+                painter,
+                "正在向服务器检查是否有更新…",
+                bold.clone(),
+                right - left,
+            ),
+            bold,
+            theme::AMBER_TEXT,
+        );
+        return;
+    }
+    if task.is_updating() {
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(
+                painter,
+                "正在下载更新，完成后替换旧文件…",
+                bold.clone(),
+                right - left,
+            ),
+            bold,
+            theme::PRIMARY_TEXT,
+        );
+        return;
+    }
+    if task.verify.is_repairing() && task.status.is_active() {
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(
+                painter,
+                "正在重新下载损坏或缺失的文件…",
+                bold.clone(),
+                right - left,
+            ),
+            bold,
+            theme::PRIMARY_TEXT,
+        );
+        return;
+    }
+    if let VerifyState::Failed { failed_files, .. } = &task.verify {
+        let text = format!("校验失败  ·  {} 个文件损坏或缺失，可在详情中重新下载", failed_files.len());
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(painter, &text, bold.clone(), right - left),
+            bold,
+            theme::RED,
+        );
+        return;
+    }
+    if let UpdateState::Available { reason, .. } = &task.update {
+        let text = format!("发现新版本  ·  {reason}，可在详情中更新下载");
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(painter, &text, bold.clone(), right - left),
+            bold,
+            theme::PRIMARY_TEXT,
         );
         return;
     }

@@ -5,7 +5,7 @@
 
 use std::{fs, sync::Arc};
 
-use bt_wind::{TaskKind, TaskStatus, TaskView, engine::FileView};
+use bt_wind::{TaskKind, TaskStatus, TaskView, UpdateState, VerifyState, engine::FileView};
 
 use super::app::{BtWindApp, Page, ToastKind};
 use super::dialogs::AddDialog;
@@ -25,6 +25,11 @@ fn file(path: &str, size: u64, progress_bytes: u64) -> FileView {
 
 fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: &std::path::Path) -> TaskView {
     let has_metadata = !matches!(status, TaskStatus::FetchingMetadata);
+    let update = if matches!(status, TaskStatus::Completed) {
+        UpdateState::Idle
+    } else {
+        UpdateState::NotSupported
+    };
     TaskView {
         id,
         info_hash: fake_hash(seed),
@@ -50,6 +55,8 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
         seeding: false,
         has_metadata,
         migrating: false,
+        verify: VerifyState::NotChecked,
+        update,
     }
 }
 
@@ -249,6 +256,8 @@ fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
         seeding: false,
         has_metadata: true,
         migrating: false,
+        verify: VerifyState::NotChecked,
+        update: UpdateState::Idle,
     };
 
     let downloading_name = "RustRover-2026.3-linux-x64.tar.gz";
@@ -284,6 +293,8 @@ fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
         seeding: false,
         has_metadata: true,
         migrating: false,
+        verify: VerifyState::NotChecked,
+        update: UpdateState::NotSupported,
     };
 
     vec![completed, downloading]
@@ -410,6 +421,45 @@ impl BtWindApp {
                 let tasks = fake_tasks(&download_dir);
                 self.tasks = tasks;
                 self.preview_drop_overlay = true;
+            }
+            "verify" => {
+                let mut tasks = fake_tasks(&download_dir);
+                let completed = &mut tasks[5];
+                let failed = vec![
+                    "Criterion-4K/02-雨中曲-1952.mkv".to_string(),
+                    "Criterion-4K/cover.jpg".to_string(),
+                ];
+                if let Some(idx) = completed.files.iter().position(|f| f.path == failed[0]) {
+                    let size = completed.files[idx].size;
+                    Arc::make_mut(&mut completed.files)[idx].progress_bytes = size * 64 / 100;
+                }
+                if let Some(idx) = completed.files.iter().position(|f| f.path == failed[1]) {
+                    Arc::make_mut(&mut completed.files)[idx].progress_bytes = 0;
+                }
+                completed.verify = VerifyState::Failed {
+                    failed_files: Arc::new(failed),
+                    failed_bytes: 9_900_000_000,
+                    checked_at: 1_766_000_000,
+                };
+                completed.seeding = false;
+                completed.id = 99;
+                self.selected_hash = Some(tasks[5].info_hash.clone());
+                self.tasks = tasks;
+            }
+            "update" => {
+                let mut tasks = fake_http_tasks(&download_dir);
+                let completed = &mut tasks[0];
+                completed.verify = VerifyState::Passed {
+                    checked_at: 1_766_000_000,
+                };
+                completed.update = UpdateState::Available {
+                    checked_at: 1_766_000_000,
+                    old_size: 312_000_000,
+                    new_size: 334_000_000,
+                    reason: "服务器文件版本标识（ETag）已变化".to_string(),
+                };
+                self.selected_hash = Some(tasks[0].info_hash.clone());
+                self.tasks = tasks;
             }
             "magnet_empty" => {
                 self.add_dialog = Some(AddDialog::new(&download_dir));

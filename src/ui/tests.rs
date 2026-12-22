@@ -598,6 +598,8 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         "magnet_empty",
         "http",
         "migrate",
+        "verify",
+        "update",
     ];
     for scenario in scenarios {
         // 重置界面状态，避免上一个场景残留。

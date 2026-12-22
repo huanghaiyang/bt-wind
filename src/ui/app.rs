@@ -257,9 +257,18 @@ impl BtWindApp {
                 EngineEvent::Notice { message } => {
                     let kind = if message.starts_with("下载完成")
                         || message.starts_with("已迁移")
+                        || message.starts_with("重新下载完成")
+                        || message.starts_with("更新完成")
+                        || (message.starts_with("校验完成")
+                            && !message.contains("未通过")
+                            && !message.contains("失败"))
                         || message.contains("已在所选位置")
                     {
                         ToastKind::Success
+                    } else if message.contains("未通过校验")
+                        || message.contains("校验失败")
+                    {
+                        ToastKind::Error
                     } else {
                         ToastKind::Info
                     };
