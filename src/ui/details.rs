@@ -306,6 +306,10 @@ impl BtWindApp {
                     theme::RED,
                 ),
                 _ => match &task.update {
+                    UpdateState::PendingReplace { .. } => (
+                        "新版本已下载，旧文件被占用，可在下方重试替换".to_string(),
+                        theme::AMBER_TEXT,
+                    ),
                     UpdateState::Available { .. } => (
                         "发现新版本，可在下方更新下载".to_string(),
                         theme::PRIMARY_TEXT,
@@ -422,7 +426,9 @@ impl BtWindApp {
             self.open_task_folder(task);
         }
 
-        let can_migrate = task.status.is_completed() && !task.is_operating();
+        let can_migrate = task.status.is_completed()
+            && !task.is_operating()
+            && !task.update.is_pending_replace();
         let migrate_id = ui.scope_id().with(("details_migrate", task.info_hash.as_str()));
         let migrate_resp = widgets::button_at(
             ui,
@@ -435,6 +441,8 @@ impl BtWindApp {
         );
         let migrate_resp = if task.is_operating() {
             migrate_resp.on_hover_text("任务正在校验或更新，请稍候…")
+        } else if task.update.is_pending_replace() {
+            migrate_resp.on_hover_text("任务有待替换的新版本，请先重试替换或重新检查更新")
         } else if !task.status.is_completed() {
             migrate_resp.on_hover_text("下载完成后可迁移保存位置")
         } else {
@@ -926,6 +934,9 @@ impl BtWindApp {
                 format!("正在下载更新：{}", task_percent_text(task)),
                 theme::PRIMARY_TEXT,
             ),
+            UpdateState::PendingReplace { message, .. } => {
+                (message.clone(), theme::AMBER_TEXT)
+            }
             UpdateState::Failed { message } => {
                 (format!("检查更新失败：{message}"), theme::RED)
             }
@@ -943,7 +954,7 @@ impl BtWindApp {
         let right_rect =
             Rect::from_min_size(pos2(left + half_w + gap, update_y), vec2(half_w, btn_h));
         match &task.update {
-            UpdateState::Available { .. } => {
+            UpdateState::Available { .. } | UpdateState::PendingReplace { .. } => {
                 let recheck_id = ui.scope_id().with(("maint_update_check", task.info_hash.as_str()));
                 if widgets::button_at(
                     ui,
@@ -960,13 +971,14 @@ impl BtWindApp {
                     self.engine.check_update(task.info_hash.clone());
                     self.force_refresh = true;
                 }
+                let pending_replace = task.update.is_pending_replace();
                 let update_id = ui.scope_id().with(("maint_update_start", task.info_hash.as_str()));
                 if widgets::button_at(
                     ui,
                     right_rect,
                     update_id,
-                    "更新下载",
-                    Some(Icon::Download),
+                    if pending_replace { "重试替换" } else { "更新下载" },
+                    Some(if pending_replace { Icon::Refresh } else { Icon::Download }),
                     ButtonKind::Primary,
                     enabled_base,
                 )
@@ -1095,6 +1107,22 @@ impl BtWindApp {
                 ButtonKind::Secondary,
                 false,
             );
+        } else if task.update.is_pending_replace() {
+            let id = ui.scope_id().with(("details_retry_replace", task.info_hash.as_str()));
+            if widgets::button_at(
+                ui,
+                main_rect,
+                id,
+                "重试替换",
+                Some(Icon::Refresh),
+                ButtonKind::Primary,
+                true,
+            )
+            .clicked()
+            {
+                self.engine.update_task(task.info_hash.clone());
+                self.force_refresh = true;
+            }
         } else {
             match &task.status {
                 TaskStatus::Downloading | TaskStatus::Checking | TaskStatus::FetchingMetadata => {

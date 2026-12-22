@@ -1,7 +1,10 @@
 use crate::{
     http::{HttpManager, add_http_task},
     settings::{Settings, session_dir},
-    util::{kib_to_bps_limit, move_path_blocking, unix_now},
+    util::{
+        format_error_with_busy_hint, kib_to_bps_limit, move_path_blocking, remove_path_blocking,
+        unix_now,
+    },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -10,6 +13,7 @@ use librqbit::{
     ManagedTorrent, Magnet, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
     api::TorrentIdOrHash, limits::LimitsConfig, torrent_from_bytes,
 };
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
@@ -33,6 +37,10 @@ use tokio::{
 const RESTORE_INIT_WAIT: Duration = Duration::from_millis(300);
 /// 已完成 BT 任务的轻量缓存，用于重启时在 librqbit 快速校验完成前直接展示「已完成」。
 const BT_COMPLETED_FILE: &str = "bt_completed.json";
+/// 已完成 BT 任务的归档记录：完成后从 librqbit 会话移除任务以释放文件句柄，
+/// 界面展示、校验、迁移与修复重新下载使用这里的元数据。
+const BT_ARCHIVE_FILE: &str = "bt_archive.json";
+const BT_ARCHIVE_DIR: &str = "bt_archive";
 
 /// 磁力链接解析元数据、建立任务的最长等待时间。
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
@@ -124,6 +132,14 @@ pub enum UpdateState {
         reason: String,
     },
     Updating,
+    /// 新版本已下载到临时文件，但替换旧文件时目标被占用，等待用户关闭占用程序后重试。
+    PendingReplace {
+        checked_at: u64,
+        old_size: u64,
+        new_size: u64,
+        reason: String,
+        message: String,
+    },
     Failed {
         message: String,
     },
@@ -140,6 +156,10 @@ impl UpdateState {
 
     pub fn is_updating(&self) -> bool {
         matches!(self, UpdateState::Updating)
+    }
+
+    pub fn is_pending_replace(&self) -> bool {
+        matches!(self, UpdateState::PendingReplace { .. })
     }
 }
 
@@ -274,9 +294,115 @@ pub struct SettingsOutcome {
 }
 
 struct AddedTask {
-    handle: ManagedTorrentHandle,
+    info_hash: String,
     name: String,
     already_managed: bool,
+    handle: Option<ManagedTorrentHandle>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArchivedBtFile {
+    path: String,
+    size: u64,
+    padding: bool,
+}
+
+/// 已完成 BT 任务的归档元数据。librqbit 的存储层会一直持有所有种子文件的读写句柄，
+/// 导致 Windows 阻止运行已下载的 exe 等文件；任务完成后把它从会话移除并归档到这里，
+/// 所有文件句柄随之释放，种子字节单独保存在 `bt_archive/<hash>.torrent`。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ArchivedBtTask {
+    id: usize,
+    info_hash: String,
+    name: String,
+    is_multi_file: bool,
+    output_folder: PathBuf,
+    total_bytes: u64,
+    uploaded_bytes: u64,
+    files: Vec<ArchivedBtFile>,
+    trackers: Vec<String>,
+}
+
+/// 已完成 BT 任务归档状态的共享上下文。
+#[derive(Clone)]
+struct ArchiveContext {
+    data_dir: PathBuf,
+    records: Arc<RwLock<HashMap<String, ArchivedBtTask>>>,
+    completed: Arc<RwLock<HashSet<String>>>,
+}
+
+impl ArchiveContext {
+    fn get(&self, info_hash: &str) -> Option<ArchivedBtTask> {
+        self.records
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(info_hash).cloned())
+    }
+
+    fn contains(&self, info_hash: &str) -> bool {
+        self.records
+            .read()
+            .map(|guard| guard.contains_key(info_hash))
+            .unwrap_or(false)
+    }
+
+    fn torrent_path(&self, info_hash: &str) -> PathBuf {
+        self.data_dir
+            .join(BT_ARCHIVE_DIR)
+            .join(format!("{info_hash}.torrent"))
+    }
+
+    fn insert_save(&self, record: ArchivedBtTask) -> Result<()> {
+        let info_hash = record.info_hash.clone();
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| anyhow!("BT 任务归档状态锁已损坏"))?;
+        let previous = guard.insert(info_hash.clone(), record);
+        if let Err(err) = save_bt_archive(&self.data_dir, &guard) {
+            match previous {
+                Some(old) => {
+                    guard.insert(old.info_hash.clone(), old);
+                }
+                None => {
+                    guard.remove(info_hash.as_str());
+                }
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn remove_save(&self, info_hash: &str) -> Result<Option<ArchivedBtTask>> {
+        let mut guard = self
+            .records
+            .write()
+            .map_err(|_| anyhow!("BT 任务归档状态锁已损坏"))?;
+        let Some(removed) = guard.remove(info_hash) else {
+            return Ok(None);
+        };
+        if let Err(err) = save_bt_archive(&self.data_dir, &guard) {
+            guard.insert(info_hash.to_string(), removed.clone());
+            return Err(err);
+        }
+        Ok(Some(removed))
+    }
+
+    fn mark_completed(&self, info_hash: &str) {
+        if let Ok(mut guard) = self.completed.write() {
+            if guard.insert(info_hash.to_string()) {
+                save_bt_completed(&self.data_dir, &guard);
+            }
+        }
+    }
+
+    fn forget_completed(&self, info_hash: &str) {
+        if let Ok(mut guard) = self.completed.write() {
+            if guard.remove(info_hash) {
+                save_bt_completed(&self.data_dir, &guard);
+            }
+        }
+    }
 }
 
 /// BT Wind 的下载引擎：拥有独立的 Tokio 运行时、librqbit 会话和事件通道。
@@ -289,8 +415,8 @@ pub struct Engine {
     events_rx: UnboundedReceiver<EngineEvent>,
     data_dir: PathBuf,
     http: Arc<HttpManager>,
-    /// 已下载完成的 BT 任务特征码缓存；重启校验期间用来保持「已完成」展示。
-    bt_completed: Arc<RwLock<HashSet<String>>>,
+    /// 已完成 BT 任务归档（元数据 + 种子字节）与完成缓存，统一释放文件句柄。
+    archive: ArchiveContext,
     /// BT 任务文件校验/修复状态。
     bt_verify: Arc<RwLock<HashMap<String, VerifyState>>>,
     /// 正在迁移位置或校验文件的任务占位视图；维护期间旧句柄被移除时保持界面可见。
@@ -326,9 +452,16 @@ impl Engine {
         let settings = Arc::new(RwLock::new(settings));
         let http = HttpManager::load(data_dir.clone(), settings.clone(), events_tx.clone());
         let bt_completed = Arc::new(RwLock::new(load_bt_completed(&data_dir)));
+        let archive = ArchiveContext {
+            data_dir: data_dir.clone(),
+            records: Arc::new(RwLock::new(load_bt_archive(&data_dir))),
+            completed: bt_completed,
+        };
+        sync_completed_cache_with_archive(&archive);
         // 给恢复任务的快速校验一个短暂窗口，避免第一次快照把已完成任务显示成暂停/校验中。
         let _ = runtime.block_on(async {
             wait_restored_initialization(&session, RESTORE_INIT_WAIT).await;
+            archive_ready_completed_tasks(&session, &settings, &archive).await;
         });
         let migrations = Arc::new(RwLock::new(HashMap::new()));
         let bt_verify = Arc::new(RwLock::new(HashMap::new()));
@@ -336,20 +469,18 @@ impl Engine {
             &session,
             &http,
             &migrations,
-            &bt_completed,
+            &archive,
             &bt_verify,
-            &data_dir,
         )));
         let snapshot_stop = Arc::new(AtomicBool::new(false));
         let snapshot_thread = spawn_snapshot_thread(
             session.clone(),
             http.clone(),
             migrations.clone(),
-            bt_completed.clone(),
+            archive.clone(),
             bt_verify.clone(),
             snapshot_cache.clone(),
             snapshot_stop.clone(),
-            data_dir.clone(),
         );
 
         let engine = Self {
@@ -360,7 +491,7 @@ impl Engine {
             events_rx,
             data_dir,
             http,
-            bt_completed,
+            archive,
             bt_verify,
             migrations,
             snapshot_cache,
@@ -428,9 +559,8 @@ impl Engine {
             &self.session,
             &self.http,
             &self.migrations,
-            &self.bt_completed,
+            &self.archive,
             &self.bt_verify,
-            &self.data_dir,
         )
     }
 
@@ -492,12 +622,23 @@ impl Engine {
     pub fn add_magnet(&self, text: String, target_dir: PathBuf, paused: bool) {
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let archive = self.archive.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
-            match do_add_magnet(&session, &settings, &text, &target_dir, paused, None).await {
+            match do_add_magnet(
+                &session,
+                &settings,
+                &archive,
+                &text,
+                &target_dir,
+                paused,
+                None,
+            )
+            .await
+            {
                 Ok(added) => {
                     let _ = tx.send(EngineEvent::TaskAdded {
-                        info_hash: added.handle.info_hash().as_string(),
+                        info_hash: added.info_hash,
                         name: added.name,
                         already_managed: added.already_managed,
                     });
@@ -515,12 +656,23 @@ impl Engine {
     pub fn add_torrent(&self, bytes: Vec<u8>, target_dir: PathBuf, paused: bool) {
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let archive = self.archive.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
-            match do_add_torrent(&session, &settings, &bytes, &target_dir, paused, None).await {
+            match do_add_torrent(
+                &session,
+                &settings,
+                &archive,
+                &bytes,
+                &target_dir,
+                paused,
+                None,
+            )
+            .await
+            {
                 Ok(added) => {
                     let _ = tx.send(EngineEvent::TaskAdded {
-                        info_hash: added.handle.info_hash().as_string(),
+                        info_hash: added.info_hash,
                         name: added.name,
                         already_managed: added.already_managed,
                     });
@@ -595,9 +747,10 @@ impl Engine {
             return;
         }
         let session = self.session.clone();
+        let archive = self.archive.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
-            if let Err(err) = pause_task_inner(&session, &info_hash).await {
+            if let Err(err) = pause_bt_task(&session, &archive, &info_hash).await {
                 let _ = tx.send(EngineEvent::ActionFailed {
                     action: "暂停任务".to_string(),
                     message: format!("{err:#}"),
@@ -625,9 +778,10 @@ impl Engine {
         }
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let archive = self.archive.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
-            if let Err(err) = resume_task_inner(&session, &settings, &info_hash).await {
+            if let Err(err) = resume_task_inner(&session, &settings, &archive, &info_hash).await {
                 let _ = tx.send(EngineEvent::ActionFailed {
                     action: "继续下载".to_string(),
                     message: format!("{err:#}"),
@@ -659,14 +813,13 @@ impl Engine {
             return;
         }
         let session = self.session.clone();
-        let bt_completed = self.bt_completed.clone();
+        let archive = self.archive.clone();
         let bt_verify = self.bt_verify.clone();
-        let data_dir = self.data_dir.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
-            match delete_task_inner(&session, &info_hash, delete_files).await {
+            match delete_bt_task_inner(&session, &archive, &info_hash, delete_files).await {
                 Ok(()) => {
-                    forget_bt_completed(&bt_completed, &data_dir, &info_hash);
+                    archive.forget_completed(&info_hash);
                     if let Ok(mut states) = bt_verify.write() {
                         states.remove(&info_hash);
                     }
@@ -709,6 +862,13 @@ impl Engine {
             });
             return;
         }
+        if view.update.is_pending_replace() {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: "迁移位置".to_string(),
+                message: "任务有待替换的新版本，请先重试替换或重新检查更新".to_string(),
+            });
+            return;
+        }
         if !view.status.is_completed() && !view.finished {
             let _ = self.events_tx.send(EngineEvent::ActionFailed {
                 action: "迁移位置".to_string(),
@@ -740,6 +900,7 @@ impl Engine {
 
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let archive = self.archive.clone();
         let http = self.http.clone();
         let migrations = self.migrations.clone();
         let tx = self.events_tx.clone();
@@ -749,8 +910,17 @@ impl Engine {
         self.runtime().spawn(async move {
             let result = if kind == TaskKind::Http {
                 migrate_http_task(&http, &hash_for_task, &target_dir).await
+            } else if archive.contains(&hash_for_task) && find_handle(&session, &hash_for_task).is_none() {
+                migrate_archived_bt_task(&archive, &hash_for_task, &target_dir).await
             } else {
-                migrate_bt_task(&session, &settings, &hash_for_task, &target_dir).await
+                migrate_bt_task(
+                    &session,
+                    &settings,
+                    &archive,
+                    &hash_for_task,
+                    &target_dir,
+                )
+                .await
             };
             if let Ok(mut guard) = migrations.write() {
                 guard.remove(&hash_for_task);
@@ -765,7 +935,7 @@ impl Engine {
                 Err(err) => {
                     let _ = tx.send(EngineEvent::ActionFailed {
                         action: "迁移位置".to_string(),
-                        message: format!("{err:#}"),
+                        message: format_error_with_busy_hint(&err),
                     });
                 }
             }
@@ -799,6 +969,13 @@ impl Engine {
             let _ = self.events_tx.send(EngineEvent::ActionFailed {
                 action: "校验文件".to_string(),
                 message: "任务正在更新或修复文件，请稍候".to_string(),
+            });
+            return;
+        }
+        if view.update.is_pending_replace() {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: "校验文件".to_string(),
+                message: "任务有待替换的新版本，请先重试替换或重新检查更新".to_string(),
             });
             return;
         }
@@ -845,7 +1022,7 @@ impl Engine {
                         Err(err) => {
                             let _ = tx.send(EngineEvent::ActionFailed {
                                 action: "校验文件".to_string(),
-                                message: format!("{err:#}"),
+                                message: format_error_with_busy_hint(&err),
                             });
                         }
                     }
@@ -889,6 +1066,7 @@ impl Engine {
 
                 let session = self.session.clone();
                 let settings = self.settings.clone();
+                let archive = self.archive.clone();
                 let bt_verify = self.bt_verify.clone();
                 let migrations = self.migrations.clone();
                 let tx = self.events_tx.clone();
@@ -896,7 +1074,8 @@ impl Engine {
                 let hash = info_hash.clone();
                 self.runtime().spawn(async move {
                     let result =
-                        verify_bt_task(&session, &settings, &hash, previously_failed).await;
+                        verify_bt_task(&session, &settings, &archive, &hash, previously_failed)
+                            .await;
                     if let Ok(mut guard) = migrations.write() {
                         guard.remove(&hash);
                     }
@@ -937,7 +1116,7 @@ impl Engine {
                             }
                             let _ = tx.send(EngineEvent::ActionFailed {
                                 action: "校验文件".to_string(),
-                                message: format!("{err:#}"),
+                                message: format_error_with_busy_hint(&err),
                             });
                         }
                     }
@@ -977,6 +1156,13 @@ impl Engine {
             });
             return;
         };
+        if view.kind == TaskKind::Http && view.update.is_pending_replace() {
+            let _ = self.events_tx.send(EngineEvent::ActionFailed {
+                action: "重新下载失败文件".to_string(),
+                message: "任务有待替换的新版本，请先重试替换或重新检查更新".to_string(),
+            });
+            return;
+        }
         if view.kind == TaskKind::Http {
             let http = self.http.clone();
             let tx = self.events_tx.clone();
@@ -990,13 +1176,15 @@ impl Engine {
                 if let Err(err) = result {
                     let _ = tx.send(EngineEvent::ActionFailed {
                         action: "重新下载失败文件".to_string(),
-                        message: format!("{err:#}"),
+                        message: format_error_with_busy_hint(&err),
                     });
                 }
             });
             return;
         }
 
+        let repair_archived =
+            find_handle(&self.session, &info_hash).is_none() && self.archive.contains(&info_hash);
         if let Ok(mut states) = self.bt_verify.write() {
             states.insert(
                 info_hash.clone(),
@@ -1010,13 +1198,51 @@ impl Engine {
 
         let session = self.session.clone();
         let settings = self.settings.clone();
+        let archive = self.archive.clone();
         let bt_verify = self.bt_verify.clone();
         let tx = self.events_tx.clone();
         let refresh_thread = self.snapshot_thread.clone();
         let hash = info_hash.clone();
         let name = view.name.clone();
         self.runtime().spawn(async move {
-            if let Err(err) = resume_task_inner(&session, &settings, &hash).await {
+            if repair_archived {
+                match repair_archived_bt_task(&session, &settings, &archive, &hash).await {
+                    Ok(()) => {
+                        if let Ok(mut states) = bt_verify.write() {
+                            states.insert(
+                                hash.clone(),
+                                VerifyState::Passed {
+                                    checked_at: unix_now(),
+                                },
+                            );
+                        }
+                        let _ = tx.send(EngineEvent::Notice {
+                            message: format!("重新下载完成：{name}，损坏文件已修复"),
+                        });
+                    }
+                    Err(err) => {
+                        if let Ok(mut states) = bt_verify.write() {
+                            states.insert(
+                                hash.clone(),
+                                VerifyState::Failed {
+                                    failed_files,
+                                    failed_bytes,
+                                    checked_at: unix_now(),
+                                },
+                            );
+                        }
+                        let _ = tx.send(EngineEvent::ActionFailed {
+                            action: "重新下载失败文件".to_string(),
+                            message: format_error_with_busy_hint(&err),
+                        });
+                    }
+                }
+                if let Some(thread) = refresh_thread {
+                    thread.unpark();
+                }
+                return;
+            }
+            if let Err(err) = resume_task_inner(&session, &settings, &archive, &hash).await {
                 if let Ok(mut states) = bt_verify.write() {
                     states.insert(
                         hash.clone(),
@@ -1029,7 +1255,7 @@ impl Engine {
                 }
                 let _ = tx.send(EngineEvent::ActionFailed {
                     action: "重新下载失败文件".to_string(),
-                    message: format!("{err:#}"),
+                    message: format_error_with_busy_hint(&err),
                 });
                 if let Some(thread) = refresh_thread {
                     thread.unpark();
@@ -1039,6 +1265,9 @@ impl Engine {
             let mut failure: Option<String> = None;
             loop {
                 let Some(handle) = find_handle(&session, &hash) else {
+                    if archive.contains(&hash) {
+                        break;
+                    }
                     return;
                 };
                 let stats = handle.stats();
@@ -1067,9 +1296,10 @@ impl Engine {
                         },
                     );
                 }
+                let formatted = format_error_with_busy_hint(&anyhow!(message));
                 let _ = tx.send(EngineEvent::ActionFailed {
                     action: "重新下载失败文件".to_string(),
-                    message,
+                    message: formatted,
                 });
             } else {
                 if let Ok(mut states) = bt_verify.write() {
@@ -1155,7 +1385,7 @@ impl Engine {
                 Err(err) => {
                     let _ = tx.send(EngineEvent::ActionFailed {
                         action: "检查更新".to_string(),
-                        message: format!("{err:#}"),
+                        message: format_error_with_busy_hint(&err),
                     });
                 }
             }
@@ -1197,7 +1427,7 @@ impl Engine {
             if let Err(err) = result {
                 let _ = tx.send(EngineEvent::ActionFailed {
                     action: "更新下载".to_string(),
-                    message: format!("{err:#}"),
+                    message: format_error_with_busy_hint(&err),
                 });
             }
         });
@@ -1208,8 +1438,22 @@ impl Engine {
             iter.map(|(_, handle)| handle.clone()).collect()
         });
         for handle in handles {
-            if !handle.is_paused() {
-                spawn_completion_watcher(self.session.clone(), self.settings.clone(), handle);
+            if handle.is_paused() {
+                let session = self.session.clone();
+                let archive = self.archive.clone();
+                let restored = handle.clone();
+                self.runtime().spawn(async move {
+                    if restored.wait_until_initialized().await.is_ok() && restored.stats().finished {
+                        let _ = archive_completed_handle(&session, &restored, &archive).await;
+                    }
+                });
+            } else {
+                spawn_completion_watcher(
+                    self.session.clone(),
+                    self.settings.clone(),
+                    self.archive.clone(),
+                    handle,
+                );
             }
         }
     }
@@ -1236,24 +1480,16 @@ fn spawn_snapshot_thread(
     session: Arc<Session>,
     http: Arc<HttpManager>,
     migrations: Arc<RwLock<HashMap<String, TaskView>>>,
-    bt_completed: Arc<RwLock<HashSet<String>>>,
+    archive: ArchiveContext,
     bt_verify: Arc<RwLock<HashMap<String, VerifyState>>>,
     cache: Arc<RwLock<Vec<TaskView>>>,
     stop: Arc<AtomicBool>,
-    data_dir: PathBuf,
 ) -> Option<thread::Thread> {
     thread::Builder::new()
         .name("bt-wind-snapshot".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let snapshot = snapshot_all(
-                    &session,
-                    &http,
-                    &migrations,
-                    &bt_completed,
-                    &bt_verify,
-                    &data_dir,
-                );
+                let snapshot = snapshot_all(&session, &http, &migrations, &archive, &bt_verify);
                 if let Ok(mut guard) = cache.write() {
                     *guard = snapshot;
                 }
@@ -1271,11 +1507,24 @@ fn snapshot_all(
     session: &Session,
     http: &Arc<HttpManager>,
     migrations: &Arc<RwLock<HashMap<String, TaskView>>>,
-    bt_completed: &Arc<RwLock<HashSet<String>>>,
+    archive: &ArchiveContext,
     bt_verify: &Arc<RwLock<HashMap<String, VerifyState>>>,
-    data_dir: &Path,
 ) -> Vec<TaskView> {
-    let mut tasks = snapshot_from_session(session, bt_completed, bt_verify, data_dir);
+    let mut tasks = snapshot_from_session(session, archive, bt_verify);
+    let mut present: HashSet<String> = tasks.iter().map(|task| task.info_hash.clone()).collect();
+    let verify_states = bt_verify.read().map(|map| map.clone()).unwrap_or_default();
+    if let Ok(records) = archive.records.read() {
+        for record in records.values() {
+            if !present.insert(record.info_hash.clone()) {
+                continue;
+            }
+            let verify = verify_states
+                .get(&record.info_hash)
+                .cloned()
+                .unwrap_or(VerifyState::NotChecked);
+            tasks.push(archived_task_view(record, verify));
+        }
+    }
     tasks.extend(http.snapshot());
     if let Ok(guard) = migrations.read() {
         for (hash, placeholder) in guard.iter() {
@@ -1293,17 +1542,80 @@ fn snapshot_all(
     tasks
 }
 
+fn archived_task_view(record: &ArchivedBtTask, verify: VerifyState) -> TaskView {
+    let files: Vec<FileView> = record
+        .files
+        .iter()
+        .map(|file| FileView {
+            path: file.path.clone(),
+            size: file.size,
+            progress_bytes: file.size,
+            padding: file.padding,
+        })
+        .collect();
+    let mut view = TaskView {
+        id: record.id,
+        info_hash: record.info_hash.clone(),
+        name: record.name.clone(),
+        status: TaskStatus::Completed,
+        kind: TaskKind::Torrent,
+        url: String::new(),
+        total_bytes: record.total_bytes,
+        progress_bytes: record.total_bytes,
+        progress: 1.0,
+        download_bps: 0,
+        upload_bps: 0,
+        uploaded_bytes: record.uploaded_bytes,
+        peers_live: 0,
+        peers_seen: 0,
+        eta_secs: None,
+        is_multi_file: record.is_multi_file,
+        content_path: record.output_folder.clone(),
+        files: Arc::new(files),
+        trackers: record.trackers.clone(),
+        error: None,
+        finished: true,
+        seeding: false,
+        has_metadata: true,
+        migrating: false,
+        verify: verify.clone(),
+        update: UpdateState::NotSupported,
+    };
+    match verify {
+        VerifyState::Checking => {
+            view.status = TaskStatus::Completed;
+            view.finished = false;
+            view.progress = 0.0;
+            view.progress_bytes = 0;
+        }
+        VerifyState::Repairing { .. } => {
+            view.status = TaskStatus::Downloading;
+            view.finished = false;
+            view.progress = 0.0;
+            view.progress_bytes = 0;
+        }
+        VerifyState::Passed { .. } | VerifyState::Failed { .. } => {
+            view.status = TaskStatus::Completed;
+            view.finished = true;
+            view.progress = 1.0;
+            view.progress_bytes = view.total_bytes;
+        }
+        VerifyState::NotChecked => {}
+    }
+    view
+}
+
 fn snapshot_from_session(
     session: &Session,
-    bt_completed: &Arc<RwLock<HashSet<String>>>,
+    archive: &ArchiveContext,
     bt_verify: &Arc<RwLock<HashMap<String, VerifyState>>>,
-    data_dir: &Path,
 ) -> Vec<TaskView> {
     let mut handles: Vec<(usize, ManagedTorrentHandle)> = session.with_torrents(|iter| {
         iter.map(|(id, handle)| (id, handle.clone())).collect()
     });
     handles.sort_by_key(|(id, _)| *id);
-    let cached = bt_completed
+    let cached = archive
+        .completed
         .read()
         .map(|set| set.clone())
         .unwrap_or_default();
@@ -1346,10 +1658,10 @@ fn snapshot_from_session(
         views.push(view);
     }
     if next != cached {
-        if let Ok(mut guard) = bt_completed.write() {
+        if let Ok(mut guard) = archive.completed.write() {
             if *guard != next {
                 *guard = next.clone();
-                save_bt_completed(data_dir, &next);
+                save_bt_completed(&archive.data_dir, &next);
             }
         }
     }
@@ -1393,16 +1705,173 @@ fn save_bt_completed(data_dir: &Path, completed: &HashSet<String>) {
     }
 }
 
-fn forget_bt_completed(
-    bt_completed: &Arc<RwLock<HashSet<String>>>,
-    data_dir: &Path,
-    info_hash: &str,
-) {
-    if let Ok(mut guard) = bt_completed.write() {
-        if guard.remove(info_hash) {
-            save_bt_completed(data_dir, &guard);
+fn load_bt_archive(data_dir: &Path) -> HashMap<String, ArchivedBtTask> {
+    let path = data_dir.join(BT_ARCHIVE_FILE);
+    let mut records = HashMap::new();
+    let Ok(text) = fs::read_to_string(path) else {
+        return records;
+    };
+    let Ok(list) = serde_json::from_str::<Vec<ArchivedBtTask>>(&text) else {
+        return records;
+    };
+    for record in list {
+        records.insert(record.info_hash.clone(), record);
+    }
+    records
+}
+
+fn save_bt_archive(data_dir: &Path, records: &HashMap<String, ArchivedBtTask>) -> Result<()> {
+    fs::create_dir_all(data_dir)
+        .with_context(|| format!("无法创建数据目录 {}", data_dir.display()))?;
+    let mut list: Vec<&ArchivedBtTask> = records.values().collect();
+    list.sort_by_key(|record| (record.id, record.info_hash.clone()));
+    let json = serde_json::to_vec_pretty(&list).context("序列化已归档 BT 任务失败")?;
+    let path = data_dir.join(BT_ARCHIVE_FILE);
+    let tmp = data_dir.join(format!("{BT_ARCHIVE_FILE}.tmp"));
+    if fs::write(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(&path, &json)
+        .with_context(|| format!("写入 BT 任务归档失败：{}", path.display()))
+}
+
+fn write_archive_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建归档目录 {}", parent.display()))?;
+    }
+    let tmp = path.with_file_name(format!(
+        ".{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("archive")
+    ));
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, path).is_ok() {
+            return Ok(());
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+    fs::write(path, bytes).with_context(|| format!("写入归档种子数据失败：{}", path.display()))
+}
+
+fn sync_completed_cache_with_archive(archive: &ArchiveContext) {
+    let hashes: Vec<String> = archive
+        .records
+        .read()
+        .map(|guard| guard.keys().cloned().collect())
+        .unwrap_or_default();
+    if hashes.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = archive.completed.write() {
+        let mut changed = false;
+        for hash in hashes {
+            changed |= guard.insert(hash);
+        }
+        if changed {
+            save_bt_completed(&archive.data_dir, &guard);
         }
     }
+}
+
+/// 归档已完成并已暂停的 BT 任务，或按设置停止做种后归档，释放 Windows 文件句柄。
+async fn archive_ready_completed_tasks(
+    session: &Arc<Session>,
+    settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
+) {
+    let handles: Vec<ManagedTorrentHandle> = session
+        .with_torrents(|iter| iter.map(|(_, handle)| handle.clone()).collect());
+    let stop_seeding = settings
+        .read()
+        .map(|settings| settings.stop_seeding)
+        .unwrap_or(true);
+    for handle in handles {
+        let stats = handle.stats();
+        if matches!(stats.state, TorrentStatsState::Initializing { .. }) {
+            continue;
+        }
+        let paused = handle.is_paused() || matches!(stats.state, TorrentStatsState::Paused);
+        if stats.finished && (stop_seeding || paused) {
+            let _ = archive_completed_handle(session, &handle, archive).await;
+        }
+    }
+}
+
+/// 把已完成 BT 任务从 librqbit 会话归档并移除：先持久化元数据与种子字节，
+/// 再从会话删除任务（不删除文件），从而 drop 存储层持有的全部读写句柄。
+async fn archive_completed_handle(
+    session: &Arc<Session>,
+    handle: &ManagedTorrentHandle,
+    archive: &ArchiveContext,
+) -> Result<ArchivedBtTask> {
+    let _ = pause_handle(session, handle).await;
+    let stats = handle.stats();
+    if !stats.finished {
+        bail!("任务尚未下载完成，无法归档");
+    }
+    let info_hash = handle.info_hash().as_string();
+    let output_folder = handle.output_folder().to_path_buf();
+    let name = display_name(handle);
+    let mut files = Vec::new();
+    let mut is_multi_file = false;
+    let torrent_bytes = handle
+        .with_metadata(|meta| {
+            is_multi_file = meta.file_infos.len() > 1;
+            for file in &meta.file_infos {
+                files.push(ArchivedBtFile {
+                    path: file.relative_filename.to_string_lossy().replace('\\', "/"),
+                    size: file.len,
+                    padding: file.attrs.padding,
+                });
+            }
+            meta.torrent_bytes.clone()
+        })
+        .map_err(|_| anyhow!("无法读取种子元数据"))?;
+    if torrent_bytes.is_empty() {
+        bail!("种子元数据为空，无法归档已完成任务");
+    }
+    let mut trackers: Vec<String> = handle
+        .shared()
+        .trackers
+        .iter()
+        .map(|url| url.to_string())
+        .filter(|url| {
+            url.starts_with("http://")
+                || url.starts_with("https://")
+                || url.starts_with("udp://")
+        })
+        .collect();
+    trackers.sort();
+
+    let record = ArchivedBtTask {
+        id: handle.id(),
+        info_hash: info_hash.clone(),
+        name,
+        is_multi_file,
+        output_folder,
+        total_bytes: stats.total_bytes,
+        uploaded_bytes: stats.uploaded_bytes,
+        files,
+        trackers,
+    };
+    let archive_dir = archive.data_dir.join(BT_ARCHIVE_DIR);
+    fs::create_dir_all(&archive_dir)
+        .with_context(|| format!("无法创建归档目录 {}", archive_dir.display()))?;
+    write_archive_file(&archive.torrent_path(&info_hash), &torrent_bytes)?;
+    archive.insert_save(record.clone())?;
+
+    // 此时归档已落盘，再从会话移除任务以释放存储层文件句柄。
+    session
+        .delete(TorrentIdOrHash::Id(handle.id()), false)
+        .await
+        .map_err(|err| anyhow!("从下载会话移除已完成任务失败：{err:#}"))?;
+    archive.mark_completed(&info_hash);
+    Ok(record)
 }
 
 /// 迁移 HTTP 直链任务的文件。
@@ -1429,6 +1898,7 @@ async fn migrate_http_task(
 async fn migrate_bt_task(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
     info_hash: &str,
     target_dir: &Path,
 ) -> Result<String> {
@@ -1546,7 +2016,12 @@ async fn migrate_bt_task(
     .await
     {
         Ok(new_handle) => {
-            spawn_completion_watcher(session.clone(), settings.clone(), new_handle);
+            spawn_completion_watcher(
+                session.clone(),
+                settings.clone(),
+                archive.clone(),
+                new_handle,
+            );
             Ok(format!("已迁移“{name}”到 {}", target_dir.display()))
         }
         Err(err) => {
@@ -1576,6 +2051,83 @@ async fn migrate_bt_task(
             }
         }
     }
+}
+
+/// 迁移已归档的 BT 任务：归档任务已没有活动的 librqbit 会话句柄，
+/// 直接移动磁盘文件并更新归档中的保存位置，继续保持文件句柄释放状态。
+async fn migrate_archived_bt_task(
+    archive: &ArchiveContext,
+    info_hash: &str,
+    target_dir: &Path,
+) -> Result<String> {
+    let target_dir = Settings::validate_download_dir(target_dir)?;
+    let record = archive
+        .get(info_hash)
+        .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+    let name = record.name.clone();
+    let old_output_folder = record.output_folder.clone();
+
+    let (source, destination, new_output_folder) = if record.is_multi_file {
+        let folder_name = old_output_folder
+            .file_name()
+            .map(PathBuf::from)
+            .ok_or_else(|| anyhow!("无法确定任务保存目录"))?;
+        let old_parent = old_output_folder
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        if same_dir(&old_parent, &target_dir) {
+            return Ok(format!("“{name}” 已在所选位置：{}", old_parent.display()));
+        }
+        let destination = target_dir.join(&folder_name);
+        if destination.exists() {
+            bail!("目标位置已存在同名文件夹：{}", destination.display());
+        }
+        (
+            old_output_folder.clone(),
+            destination.clone(),
+            destination,
+        )
+    } else {
+        let relative_name = record
+            .files
+            .iter()
+            .find(|file| !file.padding)
+            .map(|file| PathBuf::from(&file.path))
+            .ok_or_else(|| anyhow!("无法确定任务文件名"))?;
+        if same_dir(&old_output_folder, &target_dir) {
+            return Ok(format!(
+                "“{name}” 已在所选位置：{}",
+                old_output_folder.display()
+            ));
+        }
+        let source = old_output_folder.join(&relative_name);
+        let destination = target_dir.join(&relative_name);
+        if destination.exists() {
+            bail!("目标位置已存在同名文件：{}", destination.display());
+        }
+        (source, destination, target_dir.clone())
+    };
+    if !source.exists() {
+        bail!("本地文件不存在或已被移动：{}", source.display());
+    }
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
+    }
+
+    let source_owned = source.clone();
+    let dest_owned = destination.clone();
+    tokio::task::spawn_blocking(move || move_path_blocking(&source_owned, &dest_owned))
+        .await
+        .map_err(|err| anyhow!("迁移线程异常：{err}"))??;
+
+    let mut updated = archive
+        .get(info_hash)
+        .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+    updated.output_folder = new_output_folder;
+    archive.insert_save(updated)?;
+    Ok(format!("已迁移“{name}”到 {}", target_dir.display()))
 }
 
 async fn readd_torrent(
@@ -1633,39 +2185,69 @@ struct BtVerifyOutcome {
 async fn verify_bt_task(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
     info_hash: &str,
     previously_failed: bool,
 ) -> Result<BtVerifyOutcome> {
-    let handle = find_handle(session, info_hash)
-        .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
-    let view = task_view(&handle, false);
-    if !view.finished && !previously_failed {
-        bail!("仅支持校验已下载完成的任务");
-    }
-    let old_output_folder = handle.output_folder().to_path_buf();
-    let torrent_bytes = handle
-        .with_metadata(|meta| meta.torrent_bytes.clone())
-        .map_err(|_| anyhow!("无法读取种子元数据"))?;
-    let trackers: Vec<String> = handle
-        .shared()
-        .trackers
-        .iter()
-        .map(|url| url.to_string())
-        .filter(|url| {
-            url.starts_with("http://")
-                || url.starts_with("https://")
-                || url.starts_with("udp://")
-        })
-        .collect();
-    let name = view.name.clone();
-    let was_paused = handle.is_paused();
+    let existing_handle = find_handle(session, info_hash);
+    let (old_output_folder, torrent_bytes, trackers, name, was_paused, from_archive) =
+        if let Some(handle) = existing_handle.as_ref() {
+            let view = task_view(handle, false);
+            if !view.finished && !previously_failed {
+                bail!("仅支持校验已下载完成的任务");
+            }
+            let torrent_bytes = handle
+                .with_metadata(|meta| meta.torrent_bytes.to_vec())
+                .map_err(|_| anyhow!("无法读取种子元数据"))?;
+            let trackers: Vec<String> = handle
+                .shared()
+                .trackers
+                .iter()
+                .map(|url| url.to_string())
+                .filter(|url| {
+                    url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("udp://")
+                })
+                .collect();
+            (
+                handle.output_folder().to_path_buf(),
+                torrent_bytes,
+                trackers,
+                view.name,
+                handle.is_paused(),
+                false,
+            )
+        } else {
+            let record = archive
+                .get(info_hash)
+                .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+            let torrent_path = archive.torrent_path(info_hash);
+            let torrent_bytes = fs::read(&torrent_path).with_context(|| {
+                format!("无法读取归档种子数据：{}", torrent_path.display())
+            })?;
+            (
+                record.output_folder,
+                torrent_bytes,
+                record.trackers,
+                record.name,
+                true,
+                true,
+            )
+        };
 
-    session
-        .delete(TorrentIdOrHash::Id(handle.id()), false)
-        .await
-        .map_err(|err| anyhow!("移除旧任务记录失败：{err:#}"))?;
+    if let Some(handle) = existing_handle.as_ref() {
+        session
+            .delete(TorrentIdOrHash::Id(handle.id()), false)
+            .await
+            .map_err(|err| anyhow!("移除旧任务记录失败：{err:#}"))?;
+    }
 
     let restore_original = || async {
+        if from_archive {
+            // 归档记录仍然保留，磁盘文件未被校验改动，无需恢复会话句柄。
+            return true;
+        }
         match readd_torrent(
             session,
             settings,
@@ -1678,7 +2260,12 @@ async fn verify_bt_task(
         {
             Ok(handle) => {
                 if !was_paused {
-                    spawn_completion_watcher(session.clone(), settings.clone(), handle);
+                    spawn_completion_watcher(
+                        session.clone(),
+                        settings.clone(),
+                        archive.clone(),
+                        handle,
+                    );
                 }
                 true
             }
@@ -1698,6 +2285,9 @@ async fn verify_bt_task(
     {
         Ok(handle) => handle,
         Err(err) => {
+            if from_archive {
+                return Err(anyhow!("重新加载种子校验失败：{err:#}"));
+            }
             let restored = restore_original().await;
             if restored {
                 return Err(anyhow!("重新加载种子校验失败，已恢复原任务：{err:#}"));
@@ -1712,13 +2302,15 @@ async fn verify_bt_task(
         let _ = session
             .delete(TorrentIdOrHash::Id(new_handle.id()), false)
             .await;
-        let _ = restore_original().await;
+        if !from_archive {
+            let _ = restore_original().await;
+        }
         return Err(anyhow!("等待文件校验失败：{err:#}"));
     }
 
     let stats = new_handle.stats();
     let mut file_rows: Vec<(usize, String, u64, bool)> = Vec::new();
-    new_handle
+    let metadata_result = new_handle
         .with_metadata(|meta| {
             for (idx, file) in meta.file_infos.iter().enumerate() {
                 file_rows.push((
@@ -1729,7 +2321,16 @@ async fn verify_bt_task(
                 ));
             }
         })
-        .map_err(|_| anyhow!("无法读取种子文件列表"))?;
+        .map_err(|_| anyhow!("无法读取种子文件列表"));
+    if let Err(err) = metadata_result {
+        let _ = session
+            .delete(TorrentIdOrHash::Id(new_handle.id()), false)
+            .await;
+        if !from_archive {
+            let _ = restore_original().await;
+        }
+        return Err(err);
+    }
     let mut total_files = 0usize;
     let mut failed_files = Vec::new();
     let mut failed_bytes = 0u64;
@@ -1750,9 +2351,15 @@ async fn verify_bt_task(
         }
     }
     let passed = stats.finished && failed_files.is_empty();
-    if passed && !was_paused {
+    if from_archive {
+        // 归档任务校验结束后再次从会话移除，继续保持文件句柄释放。
+        session
+            .delete(TorrentIdOrHash::Id(new_handle.id()), false)
+            .await
+            .map_err(|err| anyhow!("文件校验完成，但释放文件句柄失败：{err:#}"))?;
+    } else if passed && !was_paused {
         // 原本在继续做种的任务校验通过后恢复做种；启用「完成后停止做种」时仍由观察者自动暂停。
-        let _ = resume_task_inner(session, settings, info_hash).await;
+        let _ = resume_task_inner(session, settings, archive, info_hash).await;
     }
     Ok(BtVerifyOutcome {
         name,
@@ -1856,21 +2463,32 @@ async fn pause_handle(session: &Arc<Session>, handle: &ManagedTorrentHandle) -> 
     }
 }
 
-async fn pause_task_inner(session: &Arc<Session>, info_hash: &str) -> Result<()> {
+/// 暂停任务；若暂停的是一个已完成任务（例如关闭了完成后停止做种、正在做种），
+/// 则同时归档并移出会话以释放文件句柄。
+async fn pause_bt_task(
+    session: &Arc<Session>,
+    archive: &ArchiveContext,
+    info_hash: &str,
+) -> Result<()> {
     let handle = find_handle(session, info_hash)
         .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
-    pause_handle(session, &handle).await
+    pause_handle(session, &handle).await?;
+    if handle.stats().finished {
+        archive_completed_handle(session, &handle, archive).await?;
+    }
+    Ok(())
 }
 
 async fn resume_task_inner(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
     info_hash: &str,
 ) -> Result<()> {
     let handle = find_handle(session, info_hash)
         .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
     resume_handle(session, &handle).await?;
-    spawn_completion_watcher(session.clone(), settings.clone(), handle);
+    spawn_completion_watcher(session.clone(), settings.clone(), archive.clone(), handle);
     Ok(())
 }
 
@@ -1919,23 +2537,151 @@ async fn resume_handle(session: &Arc<Session>, handle: &ManagedTorrentHandle) ->
     }
 }
 
-async fn delete_task_inner(
+fn remove_archive_metadata(archive: &ArchiveContext, info_hash: &str) -> Result<()> {
+    archive.remove_save(info_hash)?;
+    let torrent_path = archive.torrent_path(info_hash);
+    if torrent_path.exists() {
+        let _ = fs::remove_file(&torrent_path);
+    }
+    Ok(())
+}
+
+async fn delete_archive_files(record: &ArchivedBtTask) -> Result<()> {
+    let output_folder = record.output_folder.clone();
+    let is_multi_file = record.is_multi_file;
+    let file_paths: Vec<PathBuf> = record
+        .files
+        .iter()
+        .filter(|file| !file.padding)
+        .map(|file| output_folder.join(&file.path))
+        .collect();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for path in &file_paths {
+            remove_path_blocking(path)?;
+        }
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for path in &file_paths {
+            let Some(mut current) = path.parent() else {
+                continue;
+            };
+            loop {
+                if current == output_folder && !is_multi_file {
+                    break;
+                }
+                if !current.starts_with(&output_folder) {
+                    break;
+                }
+                dirs.push(current.to_path_buf());
+                if current == output_folder {
+                    break;
+                }
+                match current.parent() {
+                    Some(parent) => current = parent,
+                    None => break,
+                }
+            }
+        }
+        dirs.sort_by(|a, b| {
+            b.components()
+                .count()
+                .cmp(&a.components().count())
+                .then_with(|| a.cmp(b))
+        });
+        dirs.dedup();
+        for dir in dirs {
+            let _ = fs::remove_dir(&dir);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| anyhow!("删除线程异常：{err}"))?
+}
+
+async fn delete_bt_task_inner(
     session: &Arc<Session>,
+    archive: &ArchiveContext,
     info_hash: &str,
     delete_files: bool,
 ) -> Result<()> {
-    let handle = find_handle(session, info_hash)
+    if let Some(handle) = find_handle(session, info_hash) {
+        session
+            .delete(TorrentIdOrHash::Id(handle.id()), delete_files)
+            .await
+            .map_err(|err| anyhow!("删除失败：{err:#}"))?;
+        // 迁移/校验期间可能同时保留归档占位，这里只清理归档元数据（文件已由会话删除）。
+        remove_archive_metadata(archive, info_hash)?;
+        return Ok(());
+    }
+    let Some(record) = archive.get(info_hash) else {
+        bail!("任务不存在或已被删除");
+    };
+    if delete_files {
+        delete_archive_files(&record).await?;
+    }
+    remove_archive_metadata(archive, info_hash)?;
+    Ok(())
+}
+
+/// 修复已归档任务中校验失败的文件：按归档种子重新加入会话并只下载缺失/损坏分片，
+/// 完成后重新归档并释放文件句柄。
+async fn repair_archived_bt_task(
+    session: &Arc<Session>,
+    settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
+    info_hash: &str,
+) -> Result<()> {
+    let record = archive
+        .get(info_hash)
         .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
-    session
-        .delete(TorrentIdOrHash::Id(handle.id()), delete_files)
-        .await
-        .map_err(|err| anyhow!("删除失败：{err:#}"))?;
+    let torrent_path = archive.torrent_path(info_hash);
+    let torrent_bytes = fs::read(&torrent_path)
+        .with_context(|| format!("无法读取归档种子数据：{}", torrent_path.display()))?;
+    let handle = readd_torrent(
+        session,
+        settings,
+        &torrent_bytes,
+        &record.output_folder,
+        &record.trackers,
+        false,
+    )
+    .await
+    .map_err(|err| anyhow!("重新加载种子失败：{err:#}"))?;
+    let mut failure: Option<String> = None;
+    loop {
+        let stats = handle.stats();
+        if stats.finished {
+            break;
+        }
+        if matches!(stats.state, TorrentStatsState::Error) {
+            failure = Some(
+                stats
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "重新下载发生错误".to_string()),
+            );
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    if let Some(message) = failure {
+        let _ = session
+            .delete(TorrentIdOrHash::Id(handle.id()), false)
+            .await;
+        return Err(anyhow!(message));
+    }
+    if let Err(err) = archive_completed_handle(session, &handle, archive).await {
+        let _ = session
+            .delete(TorrentIdOrHash::Id(handle.id()), false)
+            .await;
+        return Err(err);
+    }
     Ok(())
 }
 
 async fn do_add_magnet(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
     raw: &str,
     target_dir: &Path,
     paused: bool,
@@ -1959,6 +2705,7 @@ async fn do_add_magnet(
     let info_hash = magnet
         .as_id20()
         .ok_or_else(|| anyhow!("该磁力链接缺少 BTv1 特征码，暂不支持纯 BTv2 种子"))?;
+    let info_hash_string = info_hash.as_string();
 
     if let Some(existing) = session.with_torrents(|iter| {
         let mut found = None;
@@ -1971,9 +2718,18 @@ async fn do_add_magnet(
         found
     }) {
         return Ok(AddedTask {
+            info_hash: info_hash_string,
             name: display_name(&existing),
-            handle: existing,
             already_managed: true,
+            handle: Some(existing),
+        });
+    }
+    if let Some(record) = archive.get(&info_hash_string) {
+        return Ok(AddedTask {
+            info_hash: info_hash_string,
+            name: record.name,
+            already_managed: true,
+            handle: None,
         });
     }
 
@@ -2002,20 +2758,27 @@ async fn do_add_magnet(
         AddTorrentResponse::ListOnly(list) => list,
         AddTorrentResponse::AlreadyManaged(_, handle) => {
             return Ok(AddedTask {
+                info_hash: info_hash_string,
                 name: display_name(&handle),
-                handle,
                 already_managed: true,
+                handle: Some(handle),
             });
         }
         AddTorrentResponse::Added(_, handle) => {
             if paused {
                 pause_handle(session, &handle).await?;
             }
-            spawn_completion_watcher(session.clone(), settings.clone(), handle.clone());
+            spawn_completion_watcher(
+                session.clone(),
+                settings.clone(),
+                archive.clone(),
+                handle.clone(),
+            );
             return Ok(AddedTask {
+                info_hash: info_hash_string,
                 name: display_name(&handle),
-                handle,
                 already_managed: false,
+                handle: Some(handle),
             });
         }
     };
@@ -2052,16 +2815,24 @@ async fn do_add_magnet(
     .map_err(|err| anyhow!("创建下载任务失败：{err:#}"))?;
 
     let added = added_from_response(response)?;
-    if paused && !added.already_managed {
-        pause_handle(session, &added.handle).await?;
+    if let Some(handle) = added.handle.as_ref() {
+        if paused && !added.already_managed {
+            pause_handle(session, handle).await?;
+        }
+        spawn_completion_watcher(
+            session.clone(),
+            settings.clone(),
+            archive.clone(),
+            handle.clone(),
+        );
     }
-    spawn_completion_watcher(session.clone(), settings.clone(), added.handle.clone());
     Ok(added)
 }
 
 async fn do_add_torrent(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
     bytes: &[u8],
     target_dir: &Path,
     paused: bool,
@@ -2074,6 +2845,7 @@ async fn do_add_torrent(
     let meta = torrent_from_bytes(bytes)
         .map_err(|err| anyhow!("不是有效的 .torrent 文件：{err}"))?;
     let info_hash = meta.info_hash;
+    let info_hash_string = info_hash.as_string();
 
     if let Some(existing) = session.with_torrents(|iter| {
         let mut found = None;
@@ -2086,9 +2858,18 @@ async fn do_add_torrent(
         found
     }) {
         return Ok(AddedTask {
+            info_hash: info_hash_string,
             name: display_name(&existing),
-            handle: existing,
             already_managed: true,
+            handle: Some(existing),
+        });
+    }
+    if let Some(record) = archive.get(&info_hash_string) {
+        return Ok(AddedTask {
+            info_hash: info_hash_string,
+            name: record.name,
+            already_managed: true,
+            handle: None,
         });
     }
 
@@ -2125,24 +2906,33 @@ async fn do_add_torrent(
     .map_err(|err| anyhow!("创建下载任务失败：{err:#}"))?;
 
     let added = added_from_response(response)?;
-    if paused && !added.already_managed {
-        pause_handle(session, &added.handle).await?;
+    if let Some(handle) = added.handle.as_ref() {
+        if paused && !added.already_managed {
+            pause_handle(session, handle).await?;
+        }
+        spawn_completion_watcher(
+            session.clone(),
+            settings.clone(),
+            archive.clone(),
+            handle.clone(),
+        );
     }
-    spawn_completion_watcher(session.clone(), settings.clone(), added.handle.clone());
     Ok(added)
 }
 
 fn added_from_response(response: AddTorrentResponse) -> Result<AddedTask> {
     match response {
         AddTorrentResponse::Added(_, handle) => Ok(AddedTask {
+            info_hash: handle.info_hash().as_string(),
             name: display_name(&handle),
-            handle,
             already_managed: false,
+            handle: Some(handle),
         }),
         AddTorrentResponse::AlreadyManaged(_, handle) => Ok(AddedTask {
+            info_hash: handle.info_hash().as_string(),
             name: display_name(&handle),
-            handle,
             already_managed: true,
+            handle: Some(handle),
         }),
         AddTorrentResponse::ListOnly(_) => bail!("意外的仅解析结果，任务未创建"),
     }
@@ -2151,6 +2941,7 @@ fn added_from_response(response: AddTorrentResponse) -> Result<AddedTask> {
 fn spawn_completion_watcher(
     session: Arc<Session>,
     settings: Arc<RwLock<Settings>>,
+    archive: ArchiveContext,
     handle: ManagedTorrentHandle,
 ) {
     if handle.is_paused() {
@@ -2163,7 +2954,13 @@ fn spawn_completion_watcher(
                 .map(|s| s.stop_seeding)
                 .unwrap_or(true);
             if stop_seeding {
-                let _ = session.pause(&handle).await;
+                if archive_completed_handle(&session, &handle, &archive)
+                    .await
+                    .is_err()
+                {
+                    // 归档失败时保持旧行为：至少暂停做种，避免继续上传。
+                    let _ = session.pause(&handle).await;
+                }
             }
         }
     });
@@ -2608,6 +3405,23 @@ mod tests {
         }
     }
 
+    fn wait_archived(engine: &Engine, hash: &str) -> ArchivedBtTask {
+        let started = Instant::now();
+        loop {
+            if find_handle(&engine.session, hash).is_none() && engine.archive.contains(hash) {
+                return engine.archive.get(hash).expect("归档记录应存在");
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                panic!(
+                    "等待任务归档超时：handle_exists={} archived={}",
+                    find_handle(&engine.session, hash).is_some(),
+                    engine.archive.contains(hash)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+    }
+
     fn assert_downloaded(root: &Path, seed: &Seed) {
         let content = root.join("downloads").join("sample-release");
         assert_eq!(fs::read(content.join("hello.txt")).unwrap(), seed.big);
@@ -2804,6 +3618,7 @@ mod tests {
             .block_on(do_add_magnet(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.magnet,
                 &engine.download_dir(),
                 false,
@@ -2811,7 +3626,7 @@ mod tests {
             ))
             .unwrap();
         assert!(!added.already_managed);
-        let hash = added.handle.info_hash().as_string();
+        let hash = added.info_hash.clone();
 
         let snapshot = wait_for(&engine, 30, |tasks| {
             tasks.iter().any(|t| t.info_hash == hash && t.status.is_completed())
@@ -2823,12 +3638,30 @@ mod tests {
         assert_eq!(task.file_count(), 2);
         assert_downloaded(&dir.path, &seed);
 
-        // 下载完成后自动停止做种（默认设置）。
-        wait_for(&engine, 10, |_| {
-            find_handle(&engine.session, &hash)
-                .map(|handle| handle.is_paused())
-                .unwrap_or(false)
-        });
+        // 下载完成后自动停止做种（默认设置），并归档移出会话以释放文件句柄。
+        wait_archived(&engine, &hash);
+        assert!(find_handle(&engine.session, &hash).is_none());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let downloaded = dir.path.join("downloads").join("sample-release").join("hello.txt");
+            let started = Instant::now();
+            loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0x1 | 0x4)
+                    .open(&downloaded)
+                {
+                    Ok(_) => break,
+                    Err(err) if started.elapsed() < Duration::from_secs(5) => {
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = err;
+                    }
+                    Err(err) => panic!("应用运行期间已完成文件不应被读写句柄占用: {err}"),
+                }
+            }
+        }
 
         // 重复添加不会创建第二个任务。
         let duplicate = engine
@@ -2836,6 +3669,7 @@ mod tests {
             .block_on(do_add_magnet(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.magnet,
                 &engine.download_dir(),
                 false,
@@ -2843,6 +3677,7 @@ mod tests {
             ))
             .unwrap();
         assert!(duplicate.already_managed);
+        assert!(duplicate.handle.is_none());
         assert_eq!(engine.snapshot().len(), 1);
 
         drop(engine);
@@ -2861,13 +3696,14 @@ mod tests {
             .block_on(do_add_torrent(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.torrent_bytes,
                 &engine.download_dir(),
                 true,
                 Some(vec![seed.addr]),
             ))
             .unwrap();
-        let hash = added.handle.info_hash().as_string();
+        let hash = added.info_hash.clone();
 
         // 以暂停状态添加：应停在“已暂停”，不应开始下载。
         let snapshot = wait_for(&engine, 10, |tasks| {
@@ -2881,7 +3717,12 @@ mod tests {
 
         engine
             .runtime()
-            .block_on(resume_task_inner(&engine.session, &engine.settings, &hash))
+            .block_on(resume_task_inner(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &hash,
+            ))
             .unwrap();
 
         wait_for(&engine, 30, |tasks| {
@@ -2889,15 +3730,11 @@ mod tests {
         });
         assert_downloaded(&dir.path, &seed);
 
-        wait_for(&engine, 10, |_| {
-            find_handle(&engine.session, &hash)
-                .map(|handle| handle.is_paused())
-                .unwrap_or(false)
-        });
+        wait_archived(&engine, &hash);
 
         engine
             .runtime()
-            .block_on(delete_task_inner(&engine.session, &hash, true))
+            .block_on(delete_bt_task_inner(&engine.session, &engine.archive, &hash, true))
             .unwrap();
         assert!(engine.snapshot().is_empty());
         let content = dir.path.join("downloads").join("sample-release");
@@ -2919,18 +3756,19 @@ mod tests {
             .block_on(do_add_torrent(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.torrent_bytes,
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
             ))
             .unwrap();
-        let hash = added.handle.info_hash().as_string();
+        let hash = added.info_hash.clone();
 
         // 立即暂停，任务应进入暂停状态（无论当时是否刚开始校验）。
         engine
             .runtime()
-            .block_on(pause_task_inner(&engine.session, &hash))
+            .block_on(pause_bt_task(&engine.session, &engine.archive, &hash))
             .unwrap();
         wait_for(&engine, 10, |tasks| {
             tasks
@@ -2940,7 +3778,12 @@ mod tests {
 
         engine
             .runtime()
-            .block_on(resume_task_inner(&engine.session, &engine.settings, &hash))
+            .block_on(resume_task_inner(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &hash,
+            ))
             .unwrap();
         wait_for(&engine, 30, |tasks| {
             tasks.iter().any(|t| t.info_hash == hash && t.status.is_completed())
@@ -2981,6 +3824,7 @@ mod tests {
         let err = match engine.runtime().block_on(do_add_torrent(
             &engine.session,
             &engine.settings,
+            &engine.archive,
             &[],
             &engine.download_dir(),
             false,
@@ -3034,19 +3878,21 @@ mod tests {
             .block_on(do_add_magnet(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.magnet,
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
             ))
             .unwrap();
-        let hash = added.handle.info_hash().as_string();
+        let hash = added.info_hash.clone();
         wait_for(&engine, 30, |tasks| {
             tasks
                 .iter()
                 .any(|t| t.info_hash == hash && t.status.is_completed())
         });
         assert_downloaded(&dir.path, &seed);
+        wait_archived(&engine, &hash);
 
         let old_root = dir.path.join("downloads").join("sample-release");
         let new_dir = dir.path.join("moved-downloads");
@@ -3092,14 +3938,12 @@ mod tests {
             seed.small
         );
         assert!(!old_root.exists());
-        let handle = find_handle(&engine.session, &hash).expect("迁移后任务句柄应存在");
-        assert_eq!(handle.output_folder(), moved_root.as_path());
-
-        wait_for(&engine, 10, |_| {
-            find_handle(&engine.session, &hash)
-                .map(|handle| handle.is_paused())
-                .unwrap_or(false)
-        });
+        assert!(
+            find_handle(&engine.session, &hash).is_none(),
+            "迁移后归档任务不应重新打开文件句柄"
+        );
+        let archived = wait_archived(&engine, &hash);
+        assert_eq!(archived.output_folder, moved_root);
         drop(engine);
 
         // 重启后仍保持新的保存位置。
@@ -3117,7 +3961,12 @@ mod tests {
         );
         engine2
             .runtime()
-            .block_on(delete_task_inner(&engine2.session, &hash, true))
+            .block_on(delete_bt_task_inner(
+                &engine2.session,
+                &engine2.archive,
+                &hash,
+                true,
+            ))
             .unwrap();
         drop(engine2);
         seed_rt.block_on(seed.session.stop());
@@ -3265,21 +4114,18 @@ mod tests {
             .block_on(do_add_magnet(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.magnet,
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
             ))
             .unwrap();
-        let hash = added.handle.info_hash().as_string();
+        let hash = added.info_hash.clone();
         wait_for(&engine, 30, |tasks| {
             tasks.iter().any(|t| t.info_hash == hash && t.status.is_completed())
         });
-        wait_for(&engine, 10, |_| {
-            find_handle(&engine.session, &hash)
-                .map(|handle| handle.is_paused())
-                .unwrap_or(false)
-        });
+        wait_archived(&engine, &hash);
         drop(engine);
 
         // 模拟旧版本数据：删除完成缓存后首次启动也不应把已完成任务显示成进度条状态。
@@ -3341,6 +4187,88 @@ mod tests {
     }
 
     #[test]
+    fn startup_archives_restored_completed_bt_task_and_releases_files() {
+        let dir = TestDir::new("startup-archive");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let mut settings = test_settings(&dir.path);
+        // 关闭「完成后停止做种」，任务完成后会继续做种并留在 librqbit 会话中。
+        settings.stop_seeding = false;
+        let engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_magnet(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.magnet,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        drop(added);
+        wait_for(&engine, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        wait_for(&engine, 10, |_| {
+            find_handle(&engine.session, &hash)
+                .map(|handle| handle.stats().finished)
+                .unwrap_or(false)
+        });
+        assert!(find_handle(&engine.session, &hash).is_some());
+        assert!(engine.archive.get(&hash).is_none());
+
+        // 模拟旧版本数据：任务已完成并暂停，但仍留在会话中（文件句柄未释放）。
+        let handle = find_handle(&engine.session, &hash).unwrap();
+        engine
+            .runtime()
+            .block_on(pause_handle(&engine.session, &handle))
+            .unwrap();
+        drop(handle);
+        drop(engine);
+
+        // 新版本首次启动应自动归档旧的已完成任务，并立即以已完成状态展示。
+        let engine2 = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let first = engine2.snapshot();
+        let task = first
+            .iter()
+            .find(|t| t.info_hash == hash)
+            .expect("应恢复已完成任务");
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert!(task.finished);
+        assert_eq!(task.progress, 1.0);
+        wait_archived(&engine2, &hash);
+        assert!(find_handle(&engine2.session, &hash).is_none());
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let downloaded = dir.path.join("downloads").join("sample-release").join("hello.txt");
+            let started = Instant::now();
+            loop {
+                match std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .share_mode(0x1 | 0x4)
+                    .open(&downloaded)
+                {
+                    Ok(_) => break,
+                    Err(err) if started.elapsed() < Duration::from_secs(5) => {
+                        std::thread::sleep(Duration::from_millis(80));
+                        let _ = err;
+                    }
+                    Err(err) => panic!("启动归档后已完成文件不应被占用: {err}"),
+                }
+            }
+        }
+        drop(engine2);
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
     fn http_resume_after_connection_drop() {
         let dir = TestDir::new("http-resume");
         let payload = http_test_payload(300 * 1024);
@@ -3388,23 +4316,20 @@ mod tests {
             .block_on(do_add_magnet(
                 &engine.session,
                 &engine.settings,
+                &engine.archive,
                 &seed.magnet,
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
             ))
             .unwrap();
-        let hash = added.handle.info_hash().as_string();
+        let hash = added.info_hash.clone();
         wait_for(&engine, 30, |tasks| {
             tasks
                 .iter()
                 .any(|t| t.info_hash == hash && t.status.is_completed())
         });
-        wait_for(&engine, 10, |_| {
-            find_handle(&engine.session, &hash)
-                .map(|handle| handle.is_paused())
-                .unwrap_or(false)
-        });
+        wait_archived(&engine, &hash);
         assert_downloaded(&dir.path, &seed);
 
         // 破坏其中一个文件：模拟磁盘损坏 / 被外部修改。
@@ -3460,6 +4385,11 @@ mod tests {
         });
         let task = snapshot.iter().find(|t| t.info_hash == hash).unwrap();
         assert!(matches!(task.verify, VerifyState::Passed { .. }));
+        assert!(
+            find_handle(&engine.session, &hash).is_none(),
+            "校验完成后应再次释放文件句柄"
+        );
+        assert!(engine.archive.contains(&hash));
 
         drop(engine);
         seed_rt.block_on(seed.session.stop());
@@ -3604,5 +4534,92 @@ mod tests {
         });
         let notice = wait_for_notice(&mut engine, 5, "已是最新版本");
         assert!(notice.contains("update-http.bin"), "{notice}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn http_update_waits_for_occupied_file_and_retries_replace() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new("http-update-locked");
+        let payload_v1 = http_test_payload(150 * 1024);
+        let mut payload_v2 = http_test_payload(210 * 1024);
+        for (idx, byte) in payload_v2.iter_mut().enumerate() {
+            *byte ^= (idx % 5) as u8;
+        }
+        let server = TestHttpServer::start(payload_v1.clone(), "occupied-update.bin", false);
+        let mut engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        engine.add_http(server.url(), engine.download_dir(), false);
+        let file_path = engine.download_dir().join("occupied-update.bin");
+        wait_for(&engine, 15, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.kind == TaskKind::Http && t.status.is_completed())
+        });
+        let _ = wait_for_notice(&mut engine, 5, "下载完成");
+        let hash = engine.snapshot()[0].info_hash.clone();
+        assert_eq!(fs::read(&file_path).unwrap(), payload_v1);
+
+        server.set_payload(payload_v2.clone());
+        engine.check_update(hash.clone());
+        wait_for(&engine, 15, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.update.is_available())
+        });
+        let _ = wait_for_notice(&mut engine, 5, "发现新版本");
+
+        // 模拟外部程序独占打开旧文件：更新应先完整下载到临时文件，替换失败后进入待替换状态。
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file_path)
+            .unwrap();
+        engine.update_task(hash.clone());
+        let snapshot = wait_for(&engine, 20, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.update.is_pending_replace())
+        });
+        let task = snapshot.iter().find(|t| t.info_hash == hash).unwrap();
+        assert_eq!(task.status, TaskStatus::Completed);
+        assert!(!task.shows_progress(), "等待替换时不应显示进度条");
+        assert_eq!(task.total_bytes, payload_v1.len() as u64, "界面仍展示旧文件大小");
+        assert_eq!(task.progress_bytes, payload_v1.len() as u64);
+        let UpdateState::PendingReplace {
+            old_size,
+            new_size,
+            message,
+            ..
+        } = &task.update
+        else {
+            panic!("应处于待替换状态：{:?}", task.update);
+        };
+        assert_eq!(*old_size, payload_v1.len() as u64);
+        assert_eq!(*new_size, payload_v2.len() as u64);
+        assert!(message.contains("占用") && message.contains("重试替换"), "{message}");
+        let temp_path = file_path.with_file_name(".occupied-update.bin.btwind-update");
+        assert!(temp_path.is_file(), "替换失败后应保留已下载的更新临时文件");
+        assert_eq!(fs::read(&temp_path).unwrap(), payload_v2);
+        let failed = wait_for_action_failed(&mut engine, 5, "更新下载");
+        assert!(failed.contains("占用"), "{failed}");
+
+        // 关闭占用程序后无需重新下载，直接重试替换即可完成更新。
+        drop(handle);
+        assert_eq!(fs::read(&file_path).unwrap(), payload_v1, "旧文件应保持完整");
+        engine.update_task(hash.clone());
+        wait_for(&engine, 20, |tasks| {
+            tasks.iter().any(|t| {
+                t.info_hash == hash
+                    && t.status.is_completed()
+                    && matches!(t.update, UpdateState::UpToDate { .. })
+                    && matches!(t.verify, VerifyState::Passed { .. })
+                    && t.progress_bytes == payload_v2.len() as u64
+            })
+        });
+        let notice = wait_for_notice(&mut engine, 5, "更新完成");
+        assert!(notice.contains("已更新到最新版本"), "{notice}");
+        assert_eq!(fs::read(&file_path).unwrap(), payload_v2);
+        assert!(!temp_path.exists(), "替换成功后应清理临时文件");
     }
 }

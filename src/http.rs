@@ -2,7 +2,8 @@ use crate::{
     engine::{EngineEvent, FileView, TaskKind, TaskStatus, TaskView, UpdateState, VerifyState},
     settings::{APP_VERSION, Settings},
     util::{
-        format_bytes, move_path_blocking, sha256_file_blocking, unique_file_path, unix_now,
+        FILE_BUSY_HINT, file_io_error, format_bytes, is_file_busy_chain, is_file_busy_error,
+        move_path_blocking, retry_file_io, sha256_file_blocking, unique_file_path, unix_now,
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -14,7 +15,7 @@ use reqwest::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    fs,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard, RwLock,
@@ -39,6 +40,46 @@ const READ_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+const FILE_RETRY_DELAYS_MS: [u64; 7] = [50, 100, 150, 250, 350, 500, 700];
+
+/// 异步删除文件；遇到短暂占用时退避重试，文件本来就不存在视为成功。
+async fn remove_file_with_retry(path: &Path) -> io::Result<()> {
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::remove_file(path).await {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if is_file_busy_error(&err) && attempt < FILE_RETRY_DELAYS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(FILE_RETRY_DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 异步打开（创建/追加/截断）文件；遇到短暂占用时退避重试。
+async fn open_file_with_retry(path: &Path, append: bool) -> io::Result<tokio::fs::File> {
+    let mut attempt = 0usize;
+    loop {
+        let mut options = tokio::fs::OpenOptions::new();
+        options.write(true);
+        if append {
+            options.append(true);
+        } else {
+            options.create(true).truncate(true);
+        }
+        match options.open(path).await {
+            Ok(file) => return Ok(file),
+            Err(err) if is_file_busy_error(&err) && attempt < FILE_RETRY_DELAYS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(FILE_RETRY_DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +126,19 @@ pub(crate) struct HttpUpdateOutcome {
     pub reason: String,
 }
 
+/// 更新文件已下载完成、但旧文件被其他程序占用时的待替换信息。
+#[derive(Debug, Clone)]
+struct PendingUpdate {
+    temp_path: PathBuf,
+    downloaded: u64,
+    total: u64,
+    old_size: u64,
+    reason: String,
+    sha256: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
 struct HttpTask {
     id: usize,
     record: Mutex<HttpRecord>,
@@ -96,6 +150,8 @@ struct HttpTask {
     update: Mutex<UpdateState>,
     /// 检查更新发现新版本时的状态快照，更新失败后恢复以便用户重试。
     last_available_update: Mutex<Option<UpdateState>>,
+    /// 新版本已完整下载到临时文件，等待替换被占用的旧文件。
+    pending_update: Mutex<Option<PendingUpdate>>,
     cancel: Mutex<Option<CancellationToken>>,
     join: Mutex<Option<JoinHandle<()>>>,
     /// 每次启动下载循环递增；旧循环发现序号变化后不再写状态。
@@ -126,6 +182,7 @@ impl HttpTask {
             verify: Mutex::new(VerifyState::NotChecked),
             update: Mutex::new(UpdateState::Idle),
             last_available_update: Mutex::new(None),
+            pending_update: Mutex::new(None),
             cancel: Mutex::new(None),
             join: Mutex::new(None),
             run_seq: AtomicU64::new(0),
@@ -271,6 +328,13 @@ impl HttpManager {
             .into_iter()
             .map(|record| Arc::new(HttpTask::from_record(record)))
             .collect::<Vec<_>>();
+        // 启动时清理上次异常退出遗留的更新临时文件（待替换状态不跨重启保留）。
+        for task in &tasks {
+            let record = lock(&task.record);
+            if record.completed {
+                let _ = fs::remove_file(update_temp_path(&record.file_path));
+            }
+        }
 
         let client = Client::builder()
             .user_agent(format!("BT Wind/{APP_VERSION}"))
@@ -443,7 +507,8 @@ impl HttpManager {
         if delete_files {
             let file_path = lock(&task.record).file_path.clone();
             if file_path.exists() {
-                if let Err(err) = tokio::fs::remove_file(&file_path).await {
+                let remove_result = remove_file_with_retry(&file_path).await;
+                if let Err(err) = remove_result {
                     if err.kind() != std::io::ErrorKind::NotFound {
                         // 删除失败时保留任务并回到可恢复状态，避免状态丢失。
                         {
@@ -459,10 +524,14 @@ impl HttpManager {
                             rec.paused = true;
                         }
                         self.persist();
-                        bail!("删除文件失败：{err}");
+                        bail!("{}", file_io_error("删除文件失败", &file_path, &err));
                     }
                 }
             }
+        }
+        let pending_temp = lock(&task.pending_update).take().map(|p| p.temp_path);
+        if let Some(path) = pending_temp {
+            let _ = remove_file_with_retry(&path).await;
         }
         lock(&self.tasks).retain(|item| item.id != task.id);
         self.persist();
@@ -480,6 +549,9 @@ impl HttpManager {
             .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
         if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
             bail!("仅支持迁移已下载完成的任务");
+        }
+        if lock(&task.update).is_pending_replace() {
+            bail!("任务有待替换的新版本，请先重试替换或重新检查更新");
         }
         let (name, source) = {
             let rec = lock(&task.record);
@@ -534,10 +606,10 @@ impl HttpManager {
         }
         let update_busy = {
             let state = lock(&task.update);
-            state.is_checking() || state.is_updating()
+            state.is_checking() || state.is_updating() || state.is_pending_replace()
         };
         if update_busy {
-            bail!("任务正在检查更新或下载更新，请稍候");
+            bail!("任务正在检查更新、下载更新或等待重试替换，请稍候");
         }
         let (file_path, name, expected_sha, recorded_total) = {
             let rec = lock(&task.record);
@@ -716,6 +788,10 @@ impl HttpManager {
         if lock(&task.update).is_checking() {
             bail!("任务正在检查更新，请稍候");
         }
+        let pending_temp = lock(&task.pending_update).take().map(|p| p.temp_path);
+        if let Some(path) = pending_temp {
+            let _ = remove_file_with_retry(&path).await;
+        }
         *lock(&task.update) = UpdateState::Checking;
         *lock(&task.last_available_update) = None;
         let (url, name, old_total, old_etag, old_last_modified, file_path) = {
@@ -813,6 +889,7 @@ impl HttpManager {
     }
 
     /// 启动已发现新版本的直链更新下载（旧文件在更新完成前保持不动）。
+    /// 若上次更新已下载完成但旧文件被占用，则直接重试替换临时文件，无需重新下载。
     pub(crate) async fn start_update_task(self: &Arc<Self>, info_hash: &str) -> Result<()> {
         let task = self
             .find(info_hash)
@@ -820,18 +897,48 @@ impl HttpManager {
         if !matches!(lock(&task.phase).clone(), HttpPhase::Completed) {
             bail!("仅支持更新已下载完成的任务");
         }
-        let new_size = match lock(&task.update).clone() {
-            UpdateState::Available { new_size, .. } => new_size,
+        let current_update = lock(&task.update).clone();
+        match current_update {
+            UpdateState::Available { new_size, .. } => {
+                *lock(&task.update) = UpdateState::Updating;
+                *lock(&task.phase) = HttpPhase::Updating;
+                task.downloaded.store(0, Ordering::Relaxed);
+                task.total.store(new_size, Ordering::Relaxed);
+                task.speed_bps.store(0, Ordering::Relaxed);
+                start_update(self, &task, false);
+                Ok(())
+            }
+            UpdateState::PendingReplace {
+                checked_at,
+                old_size,
+                new_size,
+                reason,
+                ..
+            } => {
+                let pending = lock(&task.pending_update).clone();
+                let Some(pending) = pending.filter(|p| p.temp_path.is_file()) else {
+                    *lock(&task.pending_update) = None;
+                    let available = UpdateState::Available {
+                        checked_at,
+                        old_size,
+                        new_size,
+                        reason,
+                    };
+                    *lock(&task.last_available_update) = Some(available.clone());
+                    *lock(&task.update) = available;
+                    bail!("待替换的更新临时文件已丢失，请重新点击「更新下载」");
+                };
+                *lock(&task.update) = UpdateState::Updating;
+                *lock(&task.phase) = HttpPhase::Updating;
+                task.downloaded.store(pending.downloaded, Ordering::Relaxed);
+                task.total.store(pending.total, Ordering::Relaxed);
+                task.speed_bps.store(0, Ordering::Relaxed);
+                start_update(self, &task, true);
+                Ok(())
+            }
             UpdateState::Updating => bail!("任务正在下载更新，请稍候"),
             _ => bail!("请先检查更新并确认存在新版本"),
-        };
-        *lock(&task.update) = UpdateState::Updating;
-        *lock(&task.phase) = HttpPhase::Updating;
-        task.downloaded.store(0, Ordering::Relaxed);
-        task.total.store(new_size, Ordering::Relaxed);
-        task.speed_bps.store(0, Ordering::Relaxed);
-        start_update(self, &task);
-        Ok(())
+        }
     }
 }
 
@@ -972,7 +1079,7 @@ async fn compute_sha256(path: PathBuf) -> Result<String> {
         .map_err(|err| anyhow!("校验线程异常：{err}"))?
 }
 
-fn start_update(manager: &Arc<HttpManager>, task: &Arc<HttpTask>) {
+fn start_update(manager: &Arc<HttpManager>, task: &Arc<HttpTask>, retry_replace: bool) {
     let token = CancellationToken::new();
     {
         let mut cancel = lock(&task.cancel);
@@ -986,7 +1093,11 @@ fn start_update(manager: &Arc<HttpManager>, task: &Arc<HttpTask>) {
     let run_task = task.clone();
     let run_token = token.clone();
     let handle = tokio::spawn(async move {
-        run_update(manager, run_task, run_token, seq).await;
+        if retry_replace {
+            run_update_replace(manager, run_task, run_token, seq).await;
+        } else {
+            run_update(manager, run_task, run_token, seq).await;
+        }
     });
     *lock(&task.join) = Some(handle);
 }
@@ -1020,9 +1131,17 @@ fn fail_update(manager: &HttpManager, task: &HttpTask, message: String) {
 }
 
 fn replace_file_blocking(temp: &Path, dest: &Path) -> Result<()> {
-    match fs::rename(temp, dest) {
+    // Windows 在目标文件被其他程序打开时，MoveFileEx 常返回「拒绝访问」或共享冲突；
+    // 先做短时间退避重试（杀毒/索引等短暂占用可自动恢复），仍失败则由调用方保留临时文件等待重试替换。
+    match retry_file_io(|| fs::rename(temp, dest)) {
         Ok(()) => Ok(()),
         Err(first_err) => {
+            if is_file_busy_error(&first_err) {
+                return Err(anyhow::Error::new(first_err).context(format!(
+                    "替换旧文件失败：{FILE_BUSY_HINT}（目标文件：{}；如已关闭占用程序，请检查文件写入权限）",
+                    dest.display()
+                )));
+            }
             let backup = dest.with_file_name(format!(
                 ".{}.btwind-old",
                 dest.file_name()
@@ -1030,23 +1149,106 @@ fn replace_file_blocking(temp: &Path, dest: &Path) -> Result<()> {
                     .unwrap_or_else(|| "download".to_string())
             ));
             let _ = fs::remove_file(&backup);
-            let moved_old = dest.exists() && fs::rename(dest, &backup).is_ok();
-            match fs::rename(temp, dest) {
+            let moved_old = dest.exists() && retry_file_io(|| fs::rename(dest, &backup)).is_ok();
+            match retry_file_io(|| fs::rename(temp, dest)) {
                 Ok(()) => {
                     let _ = fs::remove_file(&backup);
                     Ok(())
                 }
                 Err(err) => {
                     if moved_old {
-                        let _ = fs::rename(&backup, dest);
+                        let _ = retry_file_io(|| fs::rename(&backup, dest));
                     }
-                    Err(anyhow!(
-                        "替换旧文件失败：{err}（直接覆盖失败：{first_err}）"
-                    ))
+                    if is_file_busy_error(&err) {
+                        Err(anyhow::Error::new(err).context(format!(
+                            "替换旧文件失败：{FILE_BUSY_HINT}（目标文件：{}）",
+                            dest.display()
+                        )))
+                    } else {
+                        Err(anyhow::Error::new(err).context(format!(
+                            "替换旧文件失败（直接覆盖失败：{first_err}）"
+                        )))
+                    }
                 }
             }
         }
     }
+}
+
+fn fail_pending_replace(
+    manager: &HttpManager,
+    task: &HttpTask,
+    pending: PendingUpdate,
+    err: &anyhow::Error,
+    action: &str,
+) {
+    let busy = is_file_busy_chain(err) || err.to_string().contains(FILE_BUSY_HINT);
+    let message = if busy {
+        "新版本已下载，但旧文件正被其他程序占用，请关闭占用该文件的程序后点击「重试替换」".to_string()
+    } else {
+        format!(
+            "新版本已下载，但替换旧文件失败：{}。请检查文件权限后点击「重试替换」",
+            format!("{err:#}")
+        )
+    };
+    let (old_downloaded, old_total) = {
+        let rec = lock(&task.record);
+        (rec.downloaded_bytes, rec.total_bytes)
+    };
+    task.downloaded.store(old_downloaded, Ordering::Relaxed);
+    task.total.store(old_total, Ordering::Relaxed);
+    task.speed_bps.store(0, Ordering::Relaxed);
+    *lock(&task.phase) = HttpPhase::Completed;
+    *lock(&task.pending_update) = Some(pending.clone());
+    *lock(&task.update) = UpdateState::PendingReplace {
+        checked_at: unix_now(),
+        old_size: pending.old_size,
+        new_size: pending.total,
+        reason: pending.reason.clone(),
+        message: message.clone(),
+    };
+    manager.persist();
+    let _ = manager.events_tx.send(EngineEvent::ActionFailed {
+        action: action.to_string(),
+        message,
+    });
+}
+
+fn finish_update_success(manager: &HttpManager, task: &HttpTask, pending: PendingUpdate) {
+    let now = unix_now();
+    let name = {
+        let mut rec = lock(&task.record);
+        rec.total_bytes = pending.total;
+        rec.downloaded_bytes = pending.downloaded;
+        rec.completed = true;
+        rec.paused = false;
+        rec.error = None;
+        if let Some(sha) = pending.sha256.clone() {
+            rec.sha256 = Some(sha);
+        }
+        if pending.etag.is_some() {
+            rec.etag = pending.etag.clone();
+        }
+        if pending.last_modified.is_some() {
+            rec.last_modified = pending.last_modified.clone();
+        }
+        rec.name.clone()
+    };
+    task.total.store(pending.total, Ordering::Relaxed);
+    task.downloaded.store(pending.downloaded, Ordering::Relaxed);
+    task.speed_bps.store(0, Ordering::Relaxed);
+    *lock(&task.phase) = HttpPhase::Completed;
+    *lock(&task.verify) = VerifyState::Passed { checked_at: now };
+    *lock(&task.update) = UpdateState::UpToDate {
+        checked_at: now,
+        summary: "已更新到最新版本".to_string(),
+    };
+    *lock(&task.last_available_update) = None;
+    *lock(&task.pending_update) = None;
+    manager.persist();
+    let _ = manager.events_tx.send(EngineEvent::Notice {
+        message: format!("更新完成：{name} 已更新到最新版本"),
+    });
 }
 
 async fn run_update(
@@ -1062,18 +1264,37 @@ async fn run_update(
     let temp_path = update_temp_path(&file_path);
     let result = update_transfer_loop(&manager, &task, &token, seq, &url, &temp_path).await;
     if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
-        let _ = tokio::fs::remove_file(&temp_path).await;
+        let _ = remove_file_with_retry(&temp_path).await;
         return;
     }
     let (downloaded, total, etag, last_modified) = match result {
         Ok(done) => done,
         Err(err) => {
-            let _ = tokio::fs::remove_file(&temp_path).await;
+            let _ = remove_file_with_retry(&temp_path).await;
             fail_update(&manager, &task, format!("{err:#}"));
             return;
         }
     };
     let sha256 = compute_sha256(temp_path.clone()).await.ok();
+    let (old_size, reason) = match lock(&task.last_available_update).clone() {
+        Some(UpdateState::Available {
+            old_size, reason, ..
+        }) => (old_size, reason),
+        _ => {
+            let old_total = lock(&task.record).total_bytes;
+            (old_total, "服务器文件已更新".to_string())
+        }
+    };
+    let pending = PendingUpdate {
+        temp_path: temp_path.clone(),
+        downloaded,
+        total,
+        old_size,
+        reason,
+        sha256,
+        etag,
+        last_modified,
+    };
     let temp_for_replace = temp_path.clone();
     let dest_for_replace = file_path.clone();
     let replaced = tokio::task::spawn_blocking(move || {
@@ -1085,44 +1306,51 @@ async fn run_update(
         Ok(Err(err)) => Err(err),
         Err(err) => Err(anyhow!("更新文件替换线程异常：{err}")),
     };
-    if let Err(err) = replaced {
-        let _ = tokio::fs::remove_file(&temp_path).await;
-        fail_update(&manager, &task, format!("{err:#}"));
+    if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
         return;
     }
-    let now = unix_now();
-    let name = {
-        let mut rec = lock(&task.record);
-        rec.total_bytes = total;
-        rec.downloaded_bytes = downloaded;
-        rec.completed = true;
-        rec.paused = false;
-        rec.error = None;
-        if let Some(sha) = sha256 {
-            rec.sha256 = Some(sha);
+    match replaced {
+        Ok(()) => finish_update_success(&manager, &task, pending),
+        Err(err) => {
+            // 保留已下载的临时文件，用户关闭占用程序后可直接重试替换，无需重新下载。
+            fail_pending_replace(&manager, &task, pending, &err, "更新下载");
         }
-        if etag.is_some() {
-            rec.etag = etag;
-        }
-        if last_modified.is_some() {
-            rec.last_modified = last_modified;
-        }
-        rec.name.clone()
+    }
+}
+
+async fn run_update_replace(
+    manager: Arc<HttpManager>,
+    task: Arc<HttpTask>,
+    token: CancellationToken,
+    seq: u64,
+) {
+    let Some(pending) = lock(&task.pending_update).clone() else {
+        let message = "待替换的更新临时文件不存在，请重新检查更新".to_string();
+        *lock(&task.phase) = HttpPhase::Completed;
+        *lock(&task.update) = UpdateState::Failed {
+            message: message.clone(),
+        };
+        let _ = manager.events_tx.send(EngineEvent::ActionFailed {
+            action: "重试替换".to_string(),
+            message,
+        });
+        return;
     };
-    task.total.store(total, Ordering::Relaxed);
-    task.downloaded.store(downloaded, Ordering::Relaxed);
-    task.speed_bps.store(0, Ordering::Relaxed);
-    *lock(&task.phase) = HttpPhase::Completed;
-    *lock(&task.verify) = VerifyState::Passed { checked_at: now };
-    *lock(&task.update) = UpdateState::UpToDate {
-        checked_at: now,
-        summary: "已更新到最新版本".to_string(),
+    let dest = lock(&task.record).file_path.clone();
+    let temp = pending.temp_path.clone();
+    let replaced = tokio::task::spawn_blocking(move || replace_file_blocking(&temp, &dest)).await;
+    let replaced = match replaced {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(err),
+        Err(err) => Err(anyhow!("更新文件替换线程异常：{err}")),
     };
-    *lock(&task.last_available_update) = None;
-    manager.persist();
-    let _ = manager.events_tx.send(EngineEvent::Notice {
-        message: format!("更新完成：{name} 已更新到最新版本"),
-    });
+    if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
+        return;
+    }
+    match replaced {
+        Ok(()) => finish_update_success(&manager, &task, pending),
+        Err(err) => fail_pending_replace(&manager, &task, pending, &err, "重试替换"),
+    }
 }
 
 async fn update_transfer_loop(
@@ -1138,7 +1366,7 @@ async fn update_transfer_loop(
             .await
             .with_context(|| format!("无法创建保存目录 {}", parent.display()))?;
     }
-    let _ = tokio::fs::remove_file(temp_path).await;
+    let _ = remove_file_with_retry(temp_path).await;
     let response = tokio::select! {
         _ = token.cancelled() => bail!("已取消"),
         res = tokio::time::timeout(RESPONSE_TIMEOUT, manager.client.get(url).send()) => match res {
@@ -1171,13 +1399,9 @@ async fn update_transfer_loop(
     task.total.store(total, Ordering::Relaxed);
     task.downloaded.store(0, Ordering::Relaxed);
 
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(temp_path)
+    let mut file = open_file_with_retry(temp_path, false)
         .await
-        .with_context(|| format!("无法创建更新临时文件 {}", temp_path.display()))?;
+        .map_err(|err| anyhow!(file_io_error("无法创建更新临时文件", temp_path, &err)))?;
     let mut stream = response.bytes_stream();
     let mut downloaded = 0u64;
     let mut window_start = Instant::now();
@@ -1395,22 +1619,19 @@ async fn transfer_loop(
     }
     manager.persist();
 
-    let mut file = if append {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .append(true)
-            .open(&file_path)
-            .await
-            .with_context(|| format!("无法打开下载文件 {}", file_path.display()))?
-    } else {
-        tokio::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&file_path)
-            .await
-            .with_context(|| format!("无法创建下载文件 {}", file_path.display()))?
-    };
+    let mut file = open_file_with_retry(&file_path, append)
+        .await
+        .map_err(|err| {
+            anyhow!(file_io_error(
+                if append {
+                    "无法打开下载文件"
+                } else {
+                    "无法创建下载文件"
+                },
+                &file_path,
+                &err
+            ))
+        })?;
 
     let mut stream = response.bytes_stream();
     let _ = status;
@@ -1512,13 +1733,9 @@ async fn truncate_file(path: &Path) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(path)
+    open_file_with_retry(path, false)
         .await
-        .with_context(|| format!("无法重置下载文件 {}", path.display()))?;
+        .map_err(|err| anyhow!(file_io_error("无法重置下载文件", path, &err)))?;
     Ok(())
 }
 

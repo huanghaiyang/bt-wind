@@ -153,6 +153,17 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
             spinner: false,
         };
     }
+    if task.status.is_completed() && task.update.is_pending_replace() {
+        return StatusStyle {
+            label: "待替换",
+            fg: theme::AMBER_TEXT,
+            bg: theme::AMBER_SOFT,
+            accent: theme::AMBER,
+            soft: theme::AMBER_SOFT,
+            icon: Icon::Alert,
+            spinner: false,
+        };
+    }
     if task.status.is_completed() && matches!(task.update, UpdateState::Available { .. }) {
         return StatusStyle {
             label: "有新版本",
@@ -1282,6 +1293,17 @@ fn paint_task_summary(
             widgets::elide(painter, &text, bold.clone(), right - left),
             bold,
             theme::RED,
+        );
+        return;
+    }
+    if let UpdateState::PendingReplace { .. } = &task.update {
+        let text = "新版本已下载  ·  旧文件被其他程序占用，关闭占用程序后可在详情中重试替换";
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(painter, text, bold.clone(), right - left),
+            bold,
+            theme::AMBER_TEXT,
         );
         return;
     }

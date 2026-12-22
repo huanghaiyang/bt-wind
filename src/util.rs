@@ -1,11 +1,111 @@
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use std::{
-    fs,
+    fs, io,
     io::Read,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+/// 文件被其他进程占用时的统一提示，供各层错误文案复用。
+pub const FILE_BUSY_HINT: &str =
+    "文件正被其他程序占用，请关闭正在使用该文件的程序后重试";
+
+/// 判断 I/O 错误是否属于 Windows 文件占用类错误。
+/// Windows 上占用/共享冲突通常是 32、33；覆盖被打开的文件时系统常返回 5（拒绝访问）。
+pub fn is_file_busy_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        if matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33)) {
+            return true;
+        }
+    }
+    let text = err.to_string().to_ascii_lowercase();
+    text.contains("os error 32")
+        || text.contains("os error 33")
+        || text.contains("sharing violation")
+        || text.contains("lock violation")
+        || text.contains("being used by another process")
+        || text.contains("used by another process")
+        || err.to_string().contains("另一个程序正在使用")
+        || err.to_string().contains("另一个程序已锁定")
+        || err.to_string().contains("正由另一进程使用")
+}
+
+/// 从 anyhow 错误链中判断是否包含文件占用。
+pub fn is_file_busy_chain(err: &anyhow::Error) -> bool {
+    for cause in err.chain() {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if is_file_busy_error(io_err) {
+                return true;
+            }
+        }
+        let text = cause.to_string();
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("os error 32")
+            || lower.contains("os error 33")
+            || lower.contains("sharing violation")
+            || lower.contains("lock violation")
+            || lower.contains("being used by another process")
+            || text.contains("另一个程序正在使用")
+            || text.contains("另一个程序已锁定")
+            || text.contains("正由另一进程使用")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// 为错误信息补充文件被占用的处理提示，避免只展示晦涩的系统错误码。
+pub fn format_error_with_busy_hint(err: &anyhow::Error) -> String {
+    let message = format!("{err:#}");
+    if is_file_busy_chain(err) && !message.contains(FILE_BUSY_HINT) {
+        format!("{message}。{FILE_BUSY_HINT}")
+    } else {
+        message
+    }
+}
+
+/// 把底层 I/O 错误转换成面向用户的操作失败文案，占用类错误直接给出处理办法。
+pub fn file_io_error(action: &str, path: &Path, err: &io::Error) -> String {
+    if is_file_busy_error(err) {
+        format!("{action}：{}（{}）", FILE_BUSY_HINT, path.display())
+    } else {
+        format!("{action}：{err}（{}）", path.display())
+    }
+}
+
+/// 对可能由杀毒软件、资源管理器索引等造成的短暂占用做退避重试。
+pub fn retry_file_io<T>(mut op: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    const DELAYS_MS: [u64; 7] = [50, 100, 150, 250, 350, 500, 700];
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_file_busy_error(&err) && attempt < DELAYS_MS.len() => {
+                thread::sleep(Duration::from_millis(DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 判断重命名失败是否只是因为跨卷（需要走复制后删除的路径）。
+fn is_cross_device_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    if err.raw_os_error() == Some(17) {
+        return true;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(18) {
+        return true;
+    }
+    let _ = err;
+    false
+}
 
 pub fn unix_now() -> u64 {
     SystemTime::now()
@@ -16,15 +116,14 @@ pub fn unix_now() -> u64 {
 
 /// 阻塞式计算文件 SHA-256（流式读取，不把大文件一次性读入内存）。
 pub fn sha256_file_blocking(path: &Path, mut on_progress: impl FnMut(u64)) -> Result<String> {
-    let mut file = fs::File::open(path)
-        .with_context(|| format!("无法打开文件 {}", path.display()))?;
+    let mut file = retry_file_io(|| fs::File::open(path))
+        .map_err(|err| anyhow!(file_io_error("无法打开文件", path, &err)))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done = 0u64;
     loop {
-        let read = file
-            .read(&mut buf)
-            .with_context(|| format!("读取文件失败 {}", path.display()))?;
+        let read = retry_file_io(|| file.read(&mut buf))
+            .map_err(|err| anyhow!(file_io_error("读取文件失败", path, &err)))?;
         if read == 0 {
             break;
         }
@@ -137,20 +236,46 @@ pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
                 .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
         }
     }
-    match fs::rename(source, destination) {
+    match retry_file_io(|| fs::rename(source, destination)) {
         Ok(()) => Ok(()),
         Err(rename_err) => {
+            if is_file_busy_error(&rename_err) {
+                return Err(anyhow!(
+                    "移动“{}”失败：{}（源路径：{}，目标路径：{}）",
+                    source.display(),
+                    FILE_BUSY_HINT,
+                    source.display(),
+                    destination.display()
+                ));
+            }
+            if !is_cross_device_error(&rename_err) {
+                return Err(anyhow!(
+                    "移动“{}”到“{}”失败：{rename_err}",
+                    source.display(),
+                    destination.display()
+                ));
+            }
             if let Err(copy_err) = copy_recursive(source, destination) {
                 let _ = remove_path_blocking(destination);
+                let hint = if is_file_busy_chain(&copy_err) {
+                    format!("（{FILE_BUSY_HINT}）")
+                } else {
+                    String::new()
+                };
                 return Err(anyhow!(
-                    "移动“{}”失败：重命名失败（{rename_err}），复制也失败（{copy_err}）",
+                    "移动“{}”失败：跨盘复制失败（{copy_err:#}）{hint}",
                     source.display()
                 ));
             }
             if let Err(remove_err) = remove_path_blocking(source) {
                 let _ = remove_path_blocking(destination);
+                let hint = if is_file_busy_chain(&remove_err) {
+                    format!("（{FILE_BUSY_HINT}）")
+                } else {
+                    String::new()
+                };
                 return Err(anyhow!(
-                    "已复制到新位置，但删除原文件失败（{remove_err}），已撤销本次移动"
+                    "已复制到新位置，但删除原文件失败：{remove_err:#}{hint}；已撤销本次移动"
                 ));
             }
             Ok(())
@@ -175,22 +300,24 @@ fn copy_recursive(source: &Path, destination: &Path) -> Result<()> {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(source, destination)
-            .with_context(|| format!("复制文件失败 {}", source.display()))?;
+        retry_file_io(|| fs::copy(source, destination))
+            .map_err(|err| anyhow!(file_io_error("复制文件失败", source, &err)))?;
         Ok(())
     }
 }
 
-fn remove_path_blocking(path: &Path) -> Result<()> {
-    let meta = match fs::symlink_metadata(path) {
+pub(crate) fn remove_path_blocking(path: &Path) -> Result<()> {
+    let meta = match retry_file_io(|| fs::symlink_metadata(path)) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(anyhow!("无法访问 {}：{err}", path.display())),
+        Err(err) => return Err(anyhow!(file_io_error("无法访问文件", path, &err))),
     };
     if meta.is_dir() {
-        fs::remove_dir_all(path).with_context(|| format!("无法删除目录 {}", path.display()))
+        retry_file_io(|| fs::remove_dir_all(path))
+            .map_err(|err| anyhow!(file_io_error("无法删除目录", path, &err)))
     } else {
-        fs::remove_file(path).with_context(|| format!("无法删除文件 {}", path.display()))
+        retry_file_io(|| fs::remove_file(path))
+            .map_err(|err| anyhow!(file_io_error("无法删除文件", path, &err)))
     }
 }
 
@@ -292,6 +419,41 @@ mod tests {
         let third = unique_file_path(&root, "dup.txt");
         assert_eq!(third.file_name().unwrap(), "dup (2).txt");
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn move_reports_occupied_file_and_succeeds_after_release() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("util-move-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("locked.bin");
+        let destination = root.join("moved/locked.bin");
+        fs::write(&source, b"locked-file").unwrap();
+
+        let handle = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&source)
+            .unwrap();
+        let err = move_path_blocking(&source, &destination).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(FILE_BUSY_HINT),
+            "错误信息应提示文件被占用：{err:#}"
+        );
+        assert!(source.exists(), "移动失败时源文件必须保留");
+        assert!(!destination.exists(), "失败时不应留下目标文件");
+
+        drop(handle);
+        move_path_blocking(&source, &destination).unwrap();
+        assert_eq!(fs::read(&destination).unwrap(), b"locked-file");
+        assert!(!source.exists());
         let _ = fs::remove_dir_all(&root);
     }
 }
