@@ -203,7 +203,10 @@ impl DroppedFile for TestDroppedFile {
 
 /// 生成一个合法的单文件 BTv1 种子（2 KiB，一个 16 KiB 分片）。
 fn write_test_torrent(path: &Path) {
-    let info_name = "ui-drop-test.bin";
+    write_test_torrent_named(path, "ui-drop-test.bin");
+}
+
+fn write_test_torrent_named(path: &Path, info_name: &str) {
     let mut bytes = Vec::new();
     bytes.extend_from_slice(b"d4:infod6:lengthi2048e4:name");
     bytes.extend_from_slice(format!("{}:", info_name.len()).as_bytes());
@@ -393,6 +396,68 @@ fn dropped_torrent_adds_task_and_invalid_drop_is_rejected() {
             .is_some_and(|t| t.message.contains("已添加任务")),
         "任务添加成功后应弹出 toast"
     );
+}
+
+#[test]
+fn dropping_multiple_torrents_keeps_every_parse_job() {
+    let mut h = Harness::new("multi-drop");
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let names = ["multi-a.bin", "multi-b.bin", "multi-c.bin", "multi-d.bin"];
+    let mut dropped: Vec<DroppedFileHandle> = Vec::new();
+    for (idx, name) in names.iter().enumerate() {
+        let path = torrent_dir.join(format!("dropped-{idx}.torrent"));
+        write_test_torrent_named(&path, name);
+        dropped.push(Arc::new(TestDroppedFile { path }));
+    }
+
+    // 同一帧拖入多个种子，模拟“种子队列”一次收到一批文件。
+    h.frame(vec![], dropped);
+    assert_eq!(h.app.pending_labels.len(), names.len(), "每个种子都应有解析提示");
+    assert_eq!(h.app.pending_job_ids.len(), names.len(), "每个种子都应有独立任务编号");
+    for idx in 0..names.len() {
+        assert!(
+            h.app.pending_labels.iter().any(|label| label.contains(&format!("dropped-{idx}.torrent"))),
+            "应显示每个种子的解析提示：{:?}",
+            h.app.pending_labels
+        );
+    }
+
+    h.wait_for(
+        Duration::from_secs(15),
+        "同一批拖入的种子都应完成解析并加入任务列表",
+        |app| {
+            app.tasks.len() == names.len()
+                && app.pending_labels.is_empty()
+                && app.pending_job_ids.is_empty()
+        },
+    );
+    let mut task_names: Vec<String> = h.app.tasks.iter().map(|task| task.name.clone()).collect();
+    task_names.sort();
+    let mut expected: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    expected.sort();
+    assert_eq!(task_names, expected, "队列后面的种子不能丢失解析任务");
+}
+
+#[test]
+fn pending_jobs_are_removed_by_id_when_completed_out_of_order() {
+    let mut h = Harness::new("pending-out-of-order");
+    h.app.push_pending_job(101, "正在解析种子：big.torrent");
+    h.app.push_pending_job(102, "正在解析种子：small.torrent");
+
+    // 小种子先完成：只移除小种子的提示，大队列里的其它种子提示必须保留。
+    h.app.complete_pending_job(102);
+    assert_eq!(h.app.pending_job_ids, vec![101]);
+    assert_eq!(h.app.pending_labels, vec!["正在解析种子：big.torrent"]);
+
+    // 未知或重复的完成事件不应误删其他种子的提示。
+    h.app.complete_pending_job(102);
+    h.app.complete_pending_job(999);
+    assert_eq!(h.app.pending_labels, vec!["正在解析种子：big.torrent"]);
+
+    h.app.complete_pending_job(101);
+    assert!(h.app.pending_labels.is_empty());
+    assert!(h.app.pending_job_ids.is_empty());
 }
 
 #[test]
@@ -614,6 +679,7 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         h.app.migrate_dialog = None;
         h.app.toast = None;
         h.app.pending_labels.clear();
+        h.app.pending_job_ids.clear();
         h.app.tasks.clear();
         h.app.apply_preview(scenario);
 

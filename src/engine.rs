@@ -1,6 +1,9 @@
 use crate::{
     http::{HttpManager, add_http_task},
     settings::{Settings, session_dir},
+    torrent_queue::{
+        ParsedTorrent, parse_torrent_bytes, parse_worker_count, read_torrent_file,
+    },
     util::{
         format_error_with_busy_hint, kib_to_bps_limit, move_path_blocking, remove_path_blocking,
         unix_now,
@@ -8,20 +11,23 @@ use crate::{
 };
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
+use futures_util::FutureExt;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ListenerOptions,
     ManagedTorrent, Magnet, Session, SessionOptions, SessionPersistenceConfig, TorrentStatsState,
-    api::TorrentIdOrHash, limits::LimitsConfig, torrent_from_bytes,
+    api::TorrentIdOrHash, limits::LimitsConfig,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs,
     net::{Ipv6Addr, SocketAddr},
+    panic::AssertUnwindSafe,
     path::{Path, PathBuf},
     sync::{
-        Arc, RwLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc as std_mpsc,
     },
     thread,
     time::Duration,
@@ -42,7 +48,7 @@ const BT_ARCHIVE_DIR: &str = "bt_archive";
 /// 会话目录中暂存待后台恢复的暂停任务列表。
 const PAUSED_PENDING_FILE: &str = "paused_pending.json";
 
-/// 磁力链接解析元数据、建立任务的最长等待时间。
+/// 磁力链接通过 DHT / Tracker 获取种子元数据的最长等待时间（本地种子建立任务不再限时）。
 const ADD_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,11 +273,14 @@ impl TaskView {
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
     TaskAdded {
+        /// 添加请求的编号，界面据此精确移除对应的后台提示，避免乱序完成时误删其他种子提示。
+        job_id: u64,
         info_hash: String,
         name: String,
         already_managed: bool,
     },
     AddFailed {
+        job_id: u64,
         message: String,
     },
     TaskDeleted {
@@ -298,6 +307,28 @@ struct AddedTask {
     name: String,
     already_managed: bool,
     handle: Option<ManagedTorrentHandle>,
+}
+
+/// 进入解析线程池的种子任务。路径任务在线程里读取文件，避免在界面线程同步读盘。
+enum TorrentInput {
+    Path(PathBuf),
+    Bytes(Vec<u8>),
+}
+
+struct TorrentParseJob {
+    job_id: u64,
+    input: TorrentInput,
+    target_dir: PathBuf,
+    paused: bool,
+}
+
+/// 解析完成、等待写入 librqbit 会话的任务。
+struct ParsedTorrentJob {
+    job_id: u64,
+    bytes: Vec<u8>,
+    parsed: ParsedTorrent,
+    target_dir: PathBuf,
+    paused: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -451,6 +482,10 @@ pub struct Engine {
     snapshot_cache: Arc<RwLock<Vec<TaskView>>>,
     snapshot_stop: Arc<AtomicBool>,
     snapshot_thread: Option<thread::Thread>,
+    /// 种子解析线程池入口。解析任务通过无界通道排队，不会因为队列繁忙被丢弃。
+    torrent_parse_tx: std_mpsc::Sender<TorrentParseJob>,
+    /// 添加请求的全局递增编号，用于将完成事件与界面上的后台提示精确对应。
+    job_seq: AtomicU64,
 }
 
 impl Engine {
@@ -519,6 +554,56 @@ impl Engine {
             snapshot_stop.clone(),
         );
 
+        // 种子解析队列：多个独立解析线程并行读取并解析 .torrent，解析结果进入单消费者的
+        // 串行添加队列。librqbit 在添加大量文件的种子时会长时间持有会话写锁，串行添加可以
+        // 避免多个添加任务互相阻塞/超时，也保证队列中后面的种子不会丢失解析任务。
+        let (torrent_parse_tx, torrent_parse_rx) = std_mpsc::channel::<TorrentParseJob>();
+        let (torrent_add_tx, torrent_add_rx) = unbounded_channel::<ParsedTorrentJob>();
+        let parse_rx = Arc::new(Mutex::new(torrent_parse_rx));
+        {
+            let add_session = session.clone();
+            let add_settings = settings.clone();
+            let add_archive = archive.clone();
+            let add_events = events_tx.clone();
+            runtime.spawn(async move {
+                run_torrent_add_worker(
+                    add_session,
+                    add_settings,
+                    add_archive,
+                    add_events,
+                    torrent_add_rx,
+                )
+                .await;
+            });
+        }
+        let parse_workers = parse_worker_count();
+        let mut spawned_workers = 0usize;
+        for idx in 0..parse_workers {
+            let rx = parse_rx.clone();
+            let add_tx = torrent_add_tx.clone();
+            let tx = events_tx.clone();
+            match thread::Builder::new()
+                .name(format!("bt-wind-parse-{idx}"))
+                .spawn(move || run_torrent_parse_worker(rx, add_tx, tx))
+            {
+                Ok(_) => spawned_workers += 1,
+                Err(err) => tracing::warn!(error = %err, "创建种子解析线程失败"),
+            }
+        }
+        if spawned_workers == 0 {
+            // 极端情况下（例如系统线程数耗尽后释放）至少保留一个解析线程，避免队列永久停滞。
+            let rx = parse_rx.clone();
+            let add_tx = torrent_add_tx.clone();
+            let tx = events_tx.clone();
+            if let Err(err) = thread::Builder::new()
+                .name("bt-wind-parse-fallback".to_string())
+                .spawn(move || run_torrent_parse_worker(rx, add_tx, tx))
+            {
+                tracing::error!(error = %err, "无法创建任何种子解析线程");
+            }
+        }
+        drop(torrent_add_tx);
+
         let engine = Self {
             runtime: Some(runtime),
             session,
@@ -533,6 +618,8 @@ impl Engine {
             snapshot_cache,
             snapshot_stop,
             snapshot_thread,
+            torrent_parse_tx,
+            job_seq: AtomicU64::new(1),
         };
         {
             let _entered = engine.runtime().enter();
@@ -670,7 +757,8 @@ impl Engine {
     }
 
     /// 添加磁力链接（或 40 位 BTv1 特征码）。解析元数据可能是耗时操作，全部在后台执行。
-    pub fn add_magnet(&self, text: String, target_dir: PathBuf, paused: bool) {
+    pub fn add_magnet(&self, text: String, target_dir: PathBuf, paused: bool) -> u64 {
+        let job_id = self.next_job_id();
         let session = self.session.clone();
         let settings = self.settings.clone();
         let archive = self.archive.clone();
@@ -689,6 +777,7 @@ impl Engine {
             {
                 Ok(added) => {
                     let _ = tx.send(EngineEvent::TaskAdded {
+                        job_id,
                         info_hash: added.info_hash,
                         name: added.name,
                         already_managed: added.already_managed,
@@ -696,49 +785,58 @@ impl Engine {
                 }
                 Err(err) => {
                     let _ = tx.send(EngineEvent::AddFailed {
+                        job_id,
                         message: format!("{err:#}"),
                     });
                 }
             }
         });
+        job_id
     }
 
-    /// 添加 .torrent 文件内容。
-    pub fn add_torrent(&self, bytes: Vec<u8>, target_dir: PathBuf, paused: bool) {
-        let session = self.session.clone();
-        let settings = self.settings.clone();
-        let archive = self.archive.clone();
-        let tx = self.events_tx.clone();
-        self.runtime().spawn(async move {
-            match do_add_torrent(
-                &session,
-                &settings,
-                &archive,
-                &bytes,
-                &target_dir,
-                paused,
-                None,
-            )
-            .await
-            {
-                Ok(added) => {
-                    let _ = tx.send(EngineEvent::TaskAdded {
-                        info_hash: added.info_hash,
-                        name: added.name,
-                        already_managed: added.already_managed,
-                    });
-                }
-                Err(err) => {
-                    let _ = tx.send(EngineEvent::AddFailed {
-                        message: format!("{err:#}"),
-                    });
-                }
-            }
-        });
+    /// 添加 .torrent 文件内容。实际解析和写盘都在后台队列中完成，不会阻塞调用线程。
+    pub fn add_torrent(&self, bytes: Vec<u8>, target_dir: PathBuf, paused: bool) -> u64 {
+        let job_id = self.next_job_id();
+        self.enqueue_torrent_job(job_id, TorrentInput::Bytes(bytes), target_dir, paused);
+        job_id
+    }
+
+    /// 添加本地 `.torrent` 文件路径。文件读取与元数据解析由多线程解析池异步完成，
+    /// 界面线程无需等待大种子的读盘/解码，也不会漏掉同一批拖入的后续种子。
+    pub fn add_torrent_file(&self, path: PathBuf, target_dir: PathBuf, paused: bool) -> u64 {
+        let job_id = self.next_job_id();
+        self.enqueue_torrent_job(job_id, TorrentInput::Path(path), target_dir, paused);
+        job_id
+    }
+
+    fn next_job_id(&self) -> u64 {
+        self.job_seq.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn enqueue_torrent_job(
+        &self,
+        job_id: u64,
+        input: TorrentInput,
+        target_dir: PathBuf,
+        paused: bool,
+    ) {
+        let job = TorrentParseJob {
+            job_id,
+            input,
+            target_dir,
+            paused,
+        };
+        if self.torrent_parse_tx.send(job).is_err() {
+            let _ = self.events_tx.send(EngineEvent::AddFailed {
+                job_id,
+                message: "后台种子解析线程不可用，请重启应用".to_string(),
+            });
+        }
     }
 
     /// 添加 HTTP/HTTPS 普通下载直链。
-    pub fn add_http(&self, url: String, target_dir: PathBuf, paused: bool) {
+    pub fn add_http(&self, url: String, target_dir: PathBuf, paused: bool) -> u64 {
+        let job_id = self.next_job_id();
         let manager = self.http.clone();
         let settings = self.settings.clone();
         let tx = self.events_tx.clone();
@@ -746,6 +844,7 @@ impl Engine {
             match add_http_task(manager, settings, &url, &target_dir, paused).await {
                 Ok((info_hash, name, already_managed)) => {
                     let _ = tx.send(EngineEvent::TaskAdded {
+                        job_id,
                         info_hash,
                         name,
                         already_managed,
@@ -753,11 +852,13 @@ impl Engine {
                 }
                 Err(err) => {
                     let _ = tx.send(EngineEvent::AddFailed {
+                        job_id,
                         message: format!("{err:#}"),
                     });
                 }
             }
         });
+        job_id
     }
 
     fn is_migrating(&self, info_hash: &str) -> bool {
@@ -2439,16 +2540,13 @@ async fn readd_torrent(
         },
         ..Default::default()
     };
-    let response = tokio::time::timeout(
-        ADD_TIMEOUT,
-        session.add_torrent(
+    let response = session
+        .add_torrent(
             AddTorrent::from_bytes(Bytes::copy_from_slice(torrent_bytes)),
             Some(options),
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("恢复任务超时，请稍后重试"))?
-    .map_err(|err| anyhow!("恢复任务失败：{err:#}"))?;
+        )
+        .await
+        .map_err(|err| anyhow!("恢复任务失败：{err:#}"))?;
     match response {
         AddTorrentResponse::Added(_, handle) | AddTorrentResponse::AlreadyManaged(_, handle) => {
             Ok(handle)
@@ -3090,16 +3188,13 @@ async fn do_add_magnet(
         initial_peers,
         ..Default::default()
     };
-    let response = tokio::time::timeout(
-        ADD_TIMEOUT,
-        session.add_torrent(
+    let response = session
+        .add_torrent(
             AddTorrent::from_bytes(list.torrent_bytes),
             Some(add_options),
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("创建下载任务超时，请稍后重试。"))?
-    .map_err(|err| anyhow!("创建下载任务失败：{err:#}"))?;
+        )
+        .await
+        .map_err(|err| anyhow!("创建下载任务失败：{err:#}"))?;
 
     let added = added_from_response(response)?;
     if let Some(handle) = added.handle.as_ref() {
@@ -3116,6 +3211,7 @@ async fn do_add_magnet(
     Ok(added)
 }
 
+#[cfg(test)]
 async fn do_add_torrent(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
@@ -3125,19 +3221,42 @@ async fn do_add_torrent(
     paused: bool,
     initial_peers: Option<Vec<SocketAddr>>,
 ) -> Result<AddedTask> {
+    let parsed = parse_torrent_bytes(bytes)?;
+    do_add_parsed_torrent(
+        session,
+        settings,
+        archive,
+        bytes,
+        &parsed,
+        target_dir,
+        paused,
+        initial_peers,
+    )
+    .await
+}
+
+/// 使用已经解析校验过的元数据把本地种子加入 librqbit 会话。
+/// 本地种子建立任务不再设置总超时：大量文件在慢盘上初始化可能超过两分钟，
+/// 旧实现会在等待会话写锁时超时并丢弃队列后面的添加任务。
+async fn do_add_parsed_torrent(
+    session: &Arc<Session>,
+    settings: &Arc<RwLock<Settings>>,
+    archive: &ArchiveContext,
+    bytes: &[u8],
+    parsed: &ParsedTorrent,
+    target_dir: &Path,
+    paused: bool,
+    initial_peers: Option<Vec<SocketAddr>>,
+) -> Result<AddedTask> {
     if bytes.is_empty() {
         bail!("种子文件为空");
     }
 
-    let meta = torrent_from_bytes(bytes)
-        .map_err(|err| anyhow!("不是有效的 .torrent 文件：{err}"))?;
-    let info_hash = meta.info_hash;
-    let info_hash_string = info_hash.as_string();
-
+    let info_hash_string = parsed.info_hash.clone();
     if let Some(existing) = session.with_torrents(|iter| {
         let mut found = None;
         for (_, handle) in iter {
-            if handle.info_hash() == info_hash {
+            if handle.info_hash().as_string() == info_hash_string {
                 found = Some(handle.clone());
                 break;
             }
@@ -3160,17 +3279,7 @@ async fn do_add_torrent(
         });
     }
 
-    let validated = meta
-        .info
-        .data
-        .validate()
-        .map_err(|err| anyhow!("种子文件内容无效：{err}"))?;
-    let name = validated
-        .name()
-        .map(|n| n.into_owned())
-        .filter(|n| !n.is_empty());
-    let is_multi = validated.iter_file_lengths().count() > 1;
-    let output_dir = destination_root(target_dir, name.as_deref(), is_multi);
+    let output_dir = destination_root(target_dir, parsed.name.as_deref(), parsed.is_multi_file);
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("无法创建下载目录 {}", output_dir.display()))?;
 
@@ -3181,16 +3290,13 @@ async fn do_add_torrent(
         initial_peers,
         ..Default::default()
     };
-    let response = tokio::time::timeout(
-        ADD_TIMEOUT,
-        session.add_torrent(
+    let response = session
+        .add_torrent(
             AddTorrent::from_bytes(Bytes::copy_from_slice(bytes)),
             Some(options),
-        ),
-    )
-    .await
-    .map_err(|_| anyhow!("创建下载任务超时，请稍后重试。"))?
-    .map_err(|err| anyhow!("创建下载任务失败：{err:#}"))?;
+        )
+        .await
+        .map_err(|err| anyhow!("创建下载任务失败：{err:#}"))?;
 
     let added = added_from_response(response)?;
     if let Some(handle) = added.handle.as_ref() {
@@ -3205,6 +3311,125 @@ async fn do_add_torrent(
         );
     }
     Ok(added)
+}
+
+/// 解析线程：读取 `.torrent` 并在独立线程中完成完整元数据解析。
+/// 单个任务失败或解析线程内 panic 都只影响该任务，线程继续处理队列中的后续种子。
+fn run_torrent_parse_worker(
+    rx: Arc<Mutex<std_mpsc::Receiver<TorrentParseJob>>>,
+    add_tx: UnboundedSender<ParsedTorrentJob>,
+    events_tx: UnboundedSender<EngineEvent>,
+) {
+    loop {
+        let job = {
+            let guard = match rx.lock() {
+                Ok(guard) => guard,
+                Err(_) => break,
+            };
+            match guard.recv() {
+                Ok(job) => job,
+                Err(_) => break,
+            }
+        };
+        let TorrentParseJob {
+            job_id,
+            input,
+            target_dir,
+            paused,
+        } = job;
+
+        let outcome = std::panic::catch_unwind(AssertUnwindSafe(
+            move || -> Result<(Vec<u8>, ParsedTorrent), String> {
+                let bytes = match input {
+                    TorrentInput::Path(path) => {
+                        let (_, bytes) = read_torrent_file(&path)?;
+                        bytes
+                    }
+                    TorrentInput::Bytes(bytes) => bytes,
+                };
+                let parsed = parse_torrent_bytes(&bytes).map_err(|err| format!("{err:#}"))?;
+                Ok((bytes, parsed))
+            },
+        ));
+
+        match outcome {
+            Ok(Ok((bytes, parsed))) => {
+                if add_tx
+                    .send(ParsedTorrentJob {
+                        job_id,
+                        bytes,
+                        parsed,
+                        target_dir,
+                        paused,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            Ok(Err(message)) => {
+                let _ = events_tx.send(EngineEvent::AddFailed { job_id, message });
+            }
+            Err(_) => {
+                let _ = events_tx.send(EngineEvent::AddFailed {
+                    job_id,
+                    message: "解析种子时发生内部错误".to_string(),
+                });
+            }
+        }
+    }
+}
+
+/// 串行添加线程：librqbit 添加大量文件种子时会持有会话写锁并同步打开所有文件，
+/// 这里保证同一时间只有一个添加任务访问会话，且某个种子失败不会中断后续队列。
+async fn run_torrent_add_worker(
+    session: Arc<Session>,
+    settings: Arc<RwLock<Settings>>,
+    archive: ArchiveContext,
+    events_tx: UnboundedSender<EngineEvent>,
+    mut rx: UnboundedReceiver<ParsedTorrentJob>,
+) {
+    while let Some(job) = rx.recv().await {
+        let ParsedTorrentJob {
+            job_id,
+            bytes,
+            parsed,
+            target_dir,
+            paused,
+        } = job;
+        let outcome = AssertUnwindSafe(do_add_parsed_torrent(
+            &session,
+            &settings,
+            &archive,
+            &bytes,
+            &parsed,
+            &target_dir,
+            paused,
+            None,
+        ))
+        .catch_unwind()
+        .await;
+
+        let event = match outcome {
+            Ok(Ok(added)) => EngineEvent::TaskAdded {
+                job_id,
+                info_hash: added.info_hash,
+                name: added.name,
+                already_managed: added.already_managed,
+            },
+            Ok(Err(err)) => EngineEvent::AddFailed {
+                job_id,
+                message: format!("{err:#}"),
+            },
+            Err(_) => EngineEvent::AddFailed {
+                job_id,
+                message: "添加种子时发生内部错误".to_string(),
+            },
+        };
+        if events_tx.send(event).is_err() {
+            break;
+        }
+    }
 }
 
 fn added_from_response(response: AddTorrentResponse) -> Result<AddedTask> {
@@ -4219,7 +4444,7 @@ mod tests {
         let mut failure = None;
         while started.elapsed() < Duration::from_secs(5) {
             for event in engine.drain_events() {
-                if let EngineEvent::AddFailed { message } = event {
+                if let EngineEvent::AddFailed { message, .. } = event {
                     failure = Some(message);
                 }
             }
@@ -5036,5 +5261,167 @@ mod tests {
         assert!(notice.contains("已更新到最新版本"), "{notice}");
         assert_eq!(fs::read(&file_path).unwrap(), payload_v2);
         assert!(!temp_path.exists(), "替换成功后应清理临时文件");
+    }
+
+    fn bencode_text(out: &mut Vec<u8>, value: &str) {
+        out.extend_from_slice(value.len().to_string().as_bytes());
+        out.push(b':');
+        out.extend_from_slice(value.as_bytes());
+    }
+
+    fn single_file_torrent_bytes(name: &str, length: u64) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(b'd');
+        bencode_text(&mut out, "info");
+        out.push(b'd');
+        bencode_text(&mut out, "length");
+        out.extend_from_slice(format!("i{length}e").as_bytes());
+        bencode_text(&mut out, "name");
+        bencode_text(&mut out, name);
+        bencode_text(&mut out, "piece length");
+        out.extend_from_slice(b"i16384e");
+        bencode_text(&mut out, "pieces");
+        let piece_count = length.div_ceil(16_384).max(1) as usize;
+        bencode_text(&mut out, &"a".repeat(piece_count * 20));
+        out.push(b'e');
+        out.push(b'e');
+        out
+    }
+
+    fn many_file_torrent_bytes(name: &str, file_count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(b'd');
+        bencode_text(&mut out, "info");
+        out.push(b'd');
+        bencode_text(&mut out, "files");
+        out.push(b'l');
+        for idx in 0..file_count {
+            out.push(b'd');
+            bencode_text(&mut out, "length");
+            out.extend_from_slice(b"i1e");
+            bencode_text(&mut out, "path");
+            out.push(b'l');
+            bencode_text(&mut out, "files");
+            bencode_text(&mut out, &format!("item-{idx:05}.bin"));
+            out.push(b'e');
+            out.push(b'e');
+        }
+        out.push(b'e');
+        bencode_text(&mut out, "name");
+        bencode_text(&mut out, name);
+        bencode_text(&mut out, "piece length");
+        out.extend_from_slice(b"i16384e");
+        bencode_text(&mut out, "pieces");
+        let pieces = file_count.div_ceil(16_384).max(1);
+        bencode_text(&mut out, &"b".repeat(pieces * 20));
+        out.push(b'e');
+        out.push(b'e');
+        out
+    }
+
+    #[test]
+    fn torrent_parse_queue_keeps_processing_jobs_after_failures() {
+        let dir = TestDir::new("torrent-queue-resilience");
+        let mut engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let target = engine.download_dir();
+        let first = single_file_torrent_bytes("first.bin", 1024);
+        let second = single_file_torrent_bytes("second.bin", 2048);
+        let third = single_file_torrent_bytes("third.bin", 3072);
+
+        let job1 = engine.add_torrent(first, target.clone(), true);
+        let job_bad = engine.add_torrent(b"this is not bencode".to_vec(), target.clone(), true);
+        let missing = dir.path.join("missing.torrent");
+        let job_missing = engine.add_torrent_file(missing, target.clone(), true);
+        let job2 = engine.add_torrent(second, target.clone(), true);
+        let job3 = engine.add_torrent(third, target, true);
+        assert_eq!(
+            [job1, job_bad, job_missing, job2, job3],
+            [1, 2, 3, 4, 5],
+            "同一批入队的解析任务应拿到连续且唯一的编号"
+        );
+
+        let mut added = HashMap::new();
+        let mut failed = HashMap::new();
+        let started = Instant::now();
+        while added.len() + failed.len() < 5 && started.elapsed() < Duration::from_secs(20) {
+            for event in engine.drain_events() {
+                match event {
+                    EngineEvent::TaskAdded {
+                        job_id, name, ..
+                    } => {
+                        added.insert(job_id, name);
+                    }
+                    EngineEvent::AddFailed { job_id, message } => {
+                        failed.insert(job_id, message);
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        assert_eq!(added.len(), 3, "失败的种子不应阻断后面的种子，added={added:?}, failed={failed:?}");
+        assert!(failed.contains_key(&job_bad), "无效种子应报告失败：{failed:?}");
+        assert!(failed.contains_key(&job_missing), "缺失种子应报告失败：{failed:?}");
+        assert!(added.values().any(|name| name == "first.bin"), "{added:?}");
+        assert!(added.values().any(|name| name == "second.bin"), "{added:?}");
+        assert!(added.values().any(|name| name == "third.bin"), "{added:?}");
+        let snapshot = wait_for(&engine, 10, |tasks| tasks.len() == 3);
+        assert_eq!(snapshot.len(), 3);
+    }
+
+    #[test]
+    fn many_file_torrent_in_queue_does_not_drop_later_seeds() {
+        let dir = TestDir::new("torrent-queue-many-files");
+        let mut engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let target = engine.download_dir();
+        let big = many_file_torrent_bytes("many-files-release", 1200);
+        let small_a = single_file_torrent_bytes("after-big-a.bin", 512);
+        let small_b = single_file_torrent_bytes("after-big-b.bin", 512);
+
+        // 同一个种子队列里先放大文件数种子，紧接着放多个小种子；
+        // 大种子初始化耗时较长时，后面的小种子也必须全部完成解析和添加。
+        let jobs = [
+            engine.add_torrent(big, target.clone(), true),
+            engine.add_torrent(small_a, target.clone(), true),
+            engine.add_torrent(small_b, target.clone(), true),
+        ];
+        assert_eq!(jobs, [1, 2, 3]);
+
+        let started = Instant::now();
+        let mut added = HashSet::new();
+        let mut failures = Vec::new();
+        while added.len() + failures.len() < jobs.len() && started.elapsed() < Duration::from_secs(45) {
+            for event in engine.drain_events() {
+                match event {
+                    EngineEvent::TaskAdded {
+                        job_id, name, ..
+                    } => {
+                        assert!(jobs.contains(&job_id));
+                        added.insert(name);
+                    }
+                    EngineEvent::AddFailed { job_id, message } => {
+                        failures.push((job_id, message));
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(failures.is_empty(), "队列中的种子不应失败：{failures:?}");
+        assert_eq!(added.len(), 3, "队列后面的种子丢失：{added:?}");
+        for expected in ["many-files-release", "after-big-a.bin", "after-big-b.bin"] {
+            assert!(added.contains(expected), "缺少任务 {expected}: {added:?}");
+        }
+        let snapshot = wait_for(&engine, 15, |tasks| tasks.len() == 3);
+        let big_task = snapshot
+            .iter()
+            .find(|task| task.name == "many-files-release")
+            .expect("大种子任务应出现在任务列表");
+        assert!(
+            big_task.files.len() >= 1200,
+            "大种子文件列表应完整解析，实际 {} 项",
+            big_task.files.len()
+        );
     }
 }

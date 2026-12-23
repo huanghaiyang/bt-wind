@@ -1,6 +1,5 @@
 use eframe::egui::{self, Color32, Context, Frame, Key, Margin, Ui};
 use std::{
-    fs,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -72,6 +71,8 @@ pub struct BtWindApp {
     pub(crate) migrate_dialog: Option<MigrateDialog>,
     pub(crate) settings_form: SettingsForm,
     pub(crate) pending_labels: Vec<String>,
+    /// 与 pending_labels 一一对应的引擎添加任务编号，完成事件按编号移除，避免乱序时误删。
+    pub(crate) pending_job_ids: Vec<u64>,
     pub(crate) toast: Option<Toast>,
     pub(crate) last_refresh: Instant,
     pub(crate) force_refresh: bool,
@@ -113,6 +114,7 @@ impl BtWindApp {
             delete_dialog: None,
             migrate_dialog: None,
             pending_labels: Vec::new(),
+            pending_job_ids: Vec::new(),
             toast: None,
             last_refresh: Instant::now(),
             force_refresh: false,
@@ -220,18 +222,33 @@ impl BtWindApp {
         }
     }
 
+    /// 记录一个后台添加请求，并保存它对应的引擎任务编号。
+    pub(crate) fn push_pending_job(&mut self, job_id: u64, label: impl Into<String>) {
+        self.pending_job_ids.push(job_id);
+        self.pending_labels.push(label.into());
+    }
+
+    /// 只移除与完成事件编号对应的提示；其它并发解析中的种子提示保持不动。
+    pub(crate) fn complete_pending_job(&mut self, job_id: u64) {
+        if let Some(index) = self.pending_job_ids.iter().position(|id| *id == job_id) {
+            self.pending_job_ids.remove(index);
+            if index < self.pending_labels.len() {
+                self.pending_labels.remove(index);
+            }
+        }
+    }
+
     pub(crate) fn handle_events(&mut self) {
         let events = self.engine.drain_events();
         for event in events {
             match event {
                 EngineEvent::TaskAdded {
+                    job_id,
                     info_hash,
                     name,
                     already_managed,
                 } => {
-                    if !self.pending_labels.is_empty() {
-                        self.pending_labels.remove(0);
-                    }
+                    self.complete_pending_job(job_id);
                     if already_managed {
                         self.toast(format!("“{name}” 已经在任务列表中"), ToastKind::Info);
                         self.selected_hash = Some(info_hash);
@@ -240,10 +257,8 @@ impl BtWindApp {
                     }
                     self.force_refresh = true;
                 }
-                EngineEvent::AddFailed { message } => {
-                    if !self.pending_labels.is_empty() {
-                        self.pending_labels.remove(0);
-                    }
+                EngineEvent::AddFailed { job_id, message } => {
+                    self.complete_pending_job(job_id);
                     self.toast(message, ToastKind::Error);
                 }
                 EngineEvent::TaskDeleted { info_hash } => {
@@ -338,11 +353,11 @@ impl BtWindApp {
         self.quick_add.clear();
         self.page = Page::All;
         if is_http {
-            self.pending_labels.push("正在获取下载信息".to_string());
-            self.engine.add_http(text, target, false);
+            let job_id = self.engine.add_http(text, target, false);
+            self.push_pending_job(job_id, "正在获取下载信息");
         } else {
-            self.pending_labels.push("正在解析磁力链接".to_string());
-            self.engine.add_magnet(text, target, false);
+            let job_id = self.engine.add_magnet(text, target, false);
+            self.push_pending_job(job_id, "正在解析磁力链接");
         }
         self.force_refresh = true;
     }
@@ -365,14 +380,24 @@ impl BtWindApp {
     }
 
     pub(crate) fn enqueue_torrent_file(&mut self, path: &Path, target_dir: PathBuf, paused: bool) {
-        match read_torrent_file(path) {
-            Ok((name, bytes)) => {
-                self.pending_labels.push(format!("正在添加种子：{name}"));
-                self.engine.add_torrent(bytes, target_dir, paused);
-                self.force_refresh = true;
-            }
-            Err(message) => self.toast(message, ToastKind::Error),
+        if !is_torrent_path(path) {
+            self.toast(
+                "仅支持拖入 .torrent 种子文件；下载直链或磁力链接请粘贴到输入框",
+                ToastKind::Error,
+            );
+            return;
         }
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("未命名.torrent")
+            .to_string();
+        // 不在界面线程同步读盘/解析；交给引擎的多线程解析队列，拖动一批种子时逐个入队。
+        let job_id = self
+            .engine
+            .add_torrent_file(path.to_path_buf(), target_dir, paused);
+        self.push_pending_job(job_id, format!("正在解析种子：{name}"));
+        self.force_refresh = true;
     }
 
     pub(crate) fn open_add_dialog(&mut self, torrent_path: Option<PathBuf>) {
@@ -427,14 +452,11 @@ impl BtWindApp {
                 }
                 self.page = Page::All;
                 if is_http {
-                    self.pending_labels.push("正在获取下载信息".to_string());
-                    self.engine
-                        .add_http(text, target_dir, !dialog.start_now);
+                    let job_id = self.engine.add_http(text, target_dir, !dialog.start_now);
+                    self.push_pending_job(job_id, "正在获取下载信息");
                 } else {
-                    self.pending_labels
-                        .push("正在解析磁力链接".to_string());
-                    self.engine
-                        .add_magnet(text, target_dir, !dialog.start_now);
+                    let job_id = self.engine.add_magnet(text, target_dir, !dialog.start_now);
+                    self.push_pending_job(job_id, "正在解析磁力链接");
                 }
             }
             AddTab::Torrent => {
@@ -447,9 +469,9 @@ impl BtWindApp {
                     .torrent_name
                     .clone()
                     .unwrap_or_else(|| "种子文件".to_string());
-                self.pending_labels.push(format!("正在添加种子：{name}"));
                 self.page = Page::All;
-                self.engine.add_torrent(bytes, target_dir, !dialog.start_now);
+                let job_id = self.engine.add_torrent(bytes, target_dir, !dialog.start_now);
+                self.push_pending_job(job_id, format!("正在解析种子：{name}"));
             }
         }
         self.force_refresh = true;
@@ -888,23 +910,7 @@ pub fn is_http_link(text: &str) -> bool {
 }
 
 pub fn read_torrent_file(path: &Path) -> Result<(String, Vec<u8>), String> {
-    if !is_torrent_path(path) {
-        return Err("请选择 .torrent 格式的种子文件".to_string());
-    }
-    let meta = fs::metadata(path).map_err(|err| format!("无法读取种子文件：{err}"))?;
-    if !meta.is_file() {
-        return Err("所选路径不是文件".to_string());
-    }
-    if meta.len() > 32 * 1024 * 1024 {
-        return Err("种子文件过大（超过 32 MB），无法添加".to_string());
-    }
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("未命名.torrent")
-        .to_string();
-    let bytes = fs::read(path).map_err(|err| format!("读取种子文件失败：{err}"))?;
-    Ok((name, bytes))
+    bt_wind::torrent_queue::read_torrent_file(path)
 }
 
 pub fn open_in_file_manager(path: &Path) {

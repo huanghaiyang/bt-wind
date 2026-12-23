@@ -1,5 +1,6 @@
 pub mod engine;
 pub mod settings;
+pub mod torrent_queue;
 pub mod util;
 
 mod http;
