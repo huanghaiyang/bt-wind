@@ -4,12 +4,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bt_wind::{Engine, EngineEvent, TaskView};
+use bt_wind::{Engine, EngineEvent, TaskView, TrafficSnapshot};
 
 use super::{
     dialogs::{AddDialog, AddTab, DeleteDialog, MigrateDialog},
     settings::SettingsForm,
     theme,
+    traffic::TrafficRange,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,6 +19,7 @@ pub enum Page {
     Downloading,
     Completed,
     Paused,
+    Traffic,
     Settings,
 }
 
@@ -28,6 +30,7 @@ impl Page {
             Page::Downloading => "正在下载",
             Page::Completed => "已完成",
             Page::Paused => "已暂停",
+            Page::Traffic => "流量统计",
             Page::Settings => "设置",
         }
     }
@@ -38,6 +41,7 @@ impl Page {
             Page::Downloading => "实时查看下载速度、进度与连接节点",
             Page::Completed => "已经下载完成的文件，随时打开所在文件夹",
             Page::Paused => "暂停中的任务可以随时继续",
+            Page::Traffic => "按天、按月查看上传与下载流量，数据仅保存在本地",
             Page::Settings => "下载位置、全局限速与网络连接",
         }
     }
@@ -70,6 +74,14 @@ pub struct BtWindApp {
     pub(crate) delete_dialog: Option<DeleteDialog>,
     pub(crate) migrate_dialog: Option<MigrateDialog>,
     pub(crate) settings_form: SettingsForm,
+    /// 最近一次读取的按天/按月流量统计。
+    pub(crate) traffic_snapshot: TrafficSnapshot,
+    /// 流量统计页当前查看维度：按天或按月。
+    pub(crate) traffic_range: TrafficRange,
+    /// 是否正在展示退出确认弹窗。
+    pub(crate) exit_confirm: bool,
+    /// 用户已确认退出；此后收到的窗口关闭请求直接放行。
+    pub(crate) exit_confirmed: bool,
     pub(crate) pending_labels: Vec<String>,
     /// 与 pending_labels 一一对应的引擎添加任务编号，完成事件按编号移除，避免乱序时误删。
     pub(crate) pending_job_ids: Vec<u64>,
@@ -98,6 +110,7 @@ impl BtWindApp {
         let settings = engine.settings();
         let active_listen_port = engine.listening_port();
         let tasks = engine.cached_snapshot();
+        let traffic_snapshot = engine.traffic_snapshot();
         bt_wind::util::startup_profile("ui.from_engine.snapshot_taken");
         Self {
             boot_listen_port: settings.listen_port,
@@ -113,6 +126,10 @@ impl BtWindApp {
             add_dialog: None,
             delete_dialog: None,
             migrate_dialog: None,
+            traffic_snapshot,
+            traffic_range: TrafficRange::Day,
+            exit_confirm: false,
+            exit_confirmed: false,
             pending_labels: Vec::new(),
             pending_job_ids: Vec::new(),
             toast: None,
@@ -141,6 +158,9 @@ impl BtWindApp {
     pub(crate) fn navigate_to(&mut self, page: Page) {
         if page == Page::Settings && self.page != Page::Settings {
             self.settings_form = SettingsForm::from_settings(&self.engine.settings());
+        }
+        if page == Page::Traffic {
+            self.traffic_snapshot = self.engine.traffic_snapshot();
         }
         self.page = page;
     }
@@ -176,7 +196,7 @@ impl BtWindApp {
             .tasks
             .iter()
             .filter(|task| match self.page {
-                Page::All | Page::Settings => true,
+                Page::All | Page::Settings | Page::Traffic => true,
                 Page::Downloading => task.status.is_active(),
                 Page::Completed => task.status.is_completed(),
                 Page::Paused => task.status.is_paused(),
@@ -202,6 +222,7 @@ impl BtWindApp {
                 self.engine.request_snapshot_refresh();
             }
             self.tasks = self.engine.cached_snapshot();
+            self.traffic_snapshot = self.engine.traffic_snapshot();
             self.last_refresh = Instant::now();
             self.force_refresh = false;
             if let Some(hash) = self.selected_hash.as_deref() {
@@ -294,6 +315,33 @@ impl BtWindApp {
                 }
             }
         }
+    }
+
+    /// 拦截窗口关闭请求：首次关闭只弹出确认框，不直接退出；确认后放行。
+    fn handle_close_request(&mut self, ctx: &Context) {
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if !close_requested || self.exit_confirmed {
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+        self.exit_confirm = true;
+        ctx.request_repaint();
+    }
+
+    /// 用户取消退出：关闭确认框，应用继续运行。
+    pub(crate) fn cancel_exit(&mut self) {
+        self.exit_confirm = false;
+    }
+
+    /// 用户确认退出：先落盘流量账本，再通知窗口关闭。
+    pub(crate) fn confirm_exit(&mut self, ctx: &Context) {
+        if self.exit_confirmed {
+            return;
+        }
+        self.engine.flush_traffic();
+        self.exit_confirm = false;
+        self.exit_confirmed = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     /// 本次新建任务实际使用的保存位置：未手动选择时跟随设置中的下载目录。
@@ -558,6 +606,7 @@ impl BtWindApp {
             )
         });
         if new_task
+            && !self.exit_confirm
             && self.add_dialog.is_none()
             && self.delete_dialog.is_none()
             && self.migrate_dialog.is_none()
@@ -565,7 +614,9 @@ impl BtWindApp {
             self.open_add_dialog(None);
         }
         if escape {
-            if self.add_dialog.is_some() {
+            if self.exit_confirm {
+                self.cancel_exit();
+            } else if self.add_dialog.is_some() {
                 self.add_dialog = None;
             } else if self.delete_dialog.is_some() {
                 self.delete_dialog = None;
@@ -573,7 +624,7 @@ impl BtWindApp {
                 self.migrate_dialog = None;
             } else if self.selected_hash.is_some() {
                 self.selected_hash = None;
-            } else if self.page == Page::Settings {
+            } else if matches!(self.page, Page::Settings | Page::Traffic) {
                 self.navigate_to(Page::All);
             }
         }
@@ -581,7 +632,11 @@ impl BtWindApp {
 
     fn handle_dropped_files(&mut self, ctx: &Context) {
         let dropped: Vec<egui::DroppedFileHandle> = ctx.input(|i| i.raw.dropped_files.clone());
-        if dropped.is_empty() || self.delete_dialog.is_some() || self.migrate_dialog.is_some() {
+        if dropped.is_empty()
+            || self.exit_confirm
+            || self.delete_dialog.is_some()
+            || self.migrate_dialog.is_some()
+        {
             return;
         }
         for file in dropped {
@@ -684,7 +739,7 @@ impl BtWindApp {
                 }
             });
 
-            if page != Page::Settings {
+            if !matches!(page, Page::Settings | Page::Traffic) {
                 let search_w = if width >= 860.0 { 206.0 } else { 156.0 };
                 let new_w = 122.0;
                 let needed = search_w + new_w + 12.0;
@@ -812,6 +867,7 @@ impl BtWindApp {
             bt_wind::util::startup_profile("ui.first_frame.start");
         }
 
+        self.handle_close_request(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
         if !self.preview_static {
@@ -839,7 +895,8 @@ impl BtWindApp {
                 self.show_sidebar(ui);
             });
 
-        let show_details = self.page != Page::Settings && self.selected_task().is_some();
+        let show_details = !matches!(self.page, Page::Settings | Page::Traffic)
+            && self.selected_task().is_some();
         if show_details {
             egui::Panel::right("details_panel")
                 .exact_size(theme::DETAILS_W)
@@ -862,16 +919,17 @@ impl BtWindApp {
                     .inner_margin(Margin::same(0)),
             )
             .show(ui, |ui| {
-                if self.page == Page::Settings {
-                    self.show_settings_page(ui);
-                } else {
-                    self.show_tasks_page(ui);
+                match self.page {
+                    Page::Settings => self.show_settings_page(ui),
+                    Page::Traffic => self.show_traffic_page(ui),
+                    _ => self.show_tasks_page(ui),
                 }
             });
 
         self.show_add_dialog(&ctx);
         self.show_delete_dialog(&ctx);
         self.show_migrate_dialog(&ctx);
+        self.show_exit_dialog(&ctx);
         self.show_toast(&ctx);
         self.show_drop_overlay(&ctx);
 

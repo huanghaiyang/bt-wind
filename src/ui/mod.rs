@@ -10,6 +10,7 @@ mod tasks;
 #[cfg(test)]
 mod tests;
 mod theme;
+mod traffic;
 mod widgets;
 
 pub use app::BtWindApp;

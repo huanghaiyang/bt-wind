@@ -4,6 +4,7 @@ use crate::{
     torrent_queue::{
         ParsedTorrent, parse_torrent_bytes, parse_worker_count, read_torrent_file,
     },
+    traffic::{TrafficSnapshot, TrafficStore},
     util::{
         format_error_with_busy_hint, kib_to_bps_limit, move_path_blocking, remove_path_blocking,
         unix_now,
@@ -472,6 +473,8 @@ pub struct Engine {
     events_rx: UnboundedReceiver<EngineEvent>,
     data_dir: PathBuf,
     http: Arc<HttpManager>,
+    /// 按天累计的本地上传/下载流量账本。
+    traffic: Arc<TrafficStore>,
     /// 已完成 BT 任务归档（元数据 + 种子字节）与完成缓存，统一释放文件句柄。
     archive: ArchiveContext,
     /// BT 任务文件校验/修复状态。
@@ -519,7 +522,13 @@ impl Engine {
             let _ = events_tx.send(EngineEvent::Notice { message });
         }
         let settings = Arc::new(RwLock::new(settings));
-        let http = HttpManager::load(data_dir.clone(), settings.clone(), events_tx.clone());
+        let traffic = Arc::new(TrafficStore::load(&data_dir));
+        let http = HttpManager::load(
+            data_dir.clone(),
+            settings.clone(),
+            events_tx.clone(),
+            traffic.clone(),
+        );
         let bt_completed = Arc::new(RwLock::new(bt_completed_cache));
         let archive = ArchiveContext {
             data_dir: data_dir.clone(),
@@ -541,6 +550,7 @@ impl Engine {
             &migrations,
             &archive,
             &bt_verify,
+            &traffic,
         )));
         crate::util::startup_profile("engine.new.initial_snapshot_done");
         let snapshot_stop = Arc::new(AtomicBool::new(false));
@@ -550,6 +560,7 @@ impl Engine {
             migrations.clone(),
             archive.clone(),
             bt_verify.clone(),
+            traffic.clone(),
             snapshot_cache.clone(),
             snapshot_stop.clone(),
         );
@@ -612,6 +623,7 @@ impl Engine {
             events_rx,
             data_dir,
             http,
+            traffic,
             archive,
             bt_verify,
             migrations,
@@ -699,7 +711,18 @@ impl Engine {
             &self.migrations,
             &self.archive,
             &self.bt_verify,
+            &self.traffic,
         )
+    }
+
+    /// 读取按天/按月聚合的上传与下载流量统计。
+    pub fn traffic_snapshot(&self) -> TrafficSnapshot {
+        self.traffic.snapshot()
+    }
+
+    /// 立即把待保存的流量账本写入磁盘（退出前调用）。
+    pub fn flush_traffic(&self) {
+        self.traffic.flush();
     }
 
     /// 读取后台线程维护的任务快照，UI 线程调用不会阻塞在 librqbit 会话锁上。
@@ -1613,6 +1636,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        // 退出前采样一次最后累计的 BT 流量，并同步落盘，最多只丢失最后一次采样以来的 HTTP 块。
+        sample_bt_traffic(&self.session, &self.traffic);
+        self.traffic.flush();
         self.snapshot_stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.snapshot_thread.take() {
             thread.unpark();
@@ -1634,6 +1660,7 @@ fn spawn_snapshot_thread(
     migrations: Arc<RwLock<HashMap<String, TaskView>>>,
     archive: ArchiveContext,
     bt_verify: Arc<RwLock<HashMap<String, VerifyState>>>,
+    traffic: Arc<TrafficStore>,
     cache: Arc<RwLock<Vec<TaskView>>>,
     stop: Arc<AtomicBool>,
 ) -> Option<thread::Thread> {
@@ -1641,18 +1668,35 @@ fn spawn_snapshot_thread(
         .name("bt-wind-snapshot".to_string())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
-                let snapshot = snapshot_all(&session, &http, &migrations, &archive, &bt_verify);
+                let snapshot = snapshot_all(
+                    &session,
+                    &http,
+                    &migrations,
+                    &archive,
+                    &bt_verify,
+                    &traffic,
+                );
                 if let Ok(mut guard) = cache.write() {
                     *guard = snapshot;
                 }
+                traffic.save_if_due();
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
                 thread::park_timeout(Duration::from_millis(200));
             }
+            // 线程即将退出时再把最后的采样与待保存账本落盘。
+            sample_bt_traffic(&session, &traffic);
+            traffic.flush();
         })
         .ok()
         .map(|handle| handle.thread().clone())
+}
+
+/// 采样 librqbit 会话级累计流量并写入本地账本。
+fn sample_bt_traffic(session: &Session, traffic: &TrafficStore) {
+    let stats = session.stats_snapshot();
+    traffic.observe_bt_session(stats.counters.fetched_bytes, stats.counters.uploaded_bytes);
 }
 
 fn snapshot_all(
@@ -1661,6 +1705,7 @@ fn snapshot_all(
     migrations: &Arc<RwLock<HashMap<String, TaskView>>>,
     archive: &ArchiveContext,
     bt_verify: &Arc<RwLock<HashMap<String, VerifyState>>>,
+    traffic: &TrafficStore,
 ) -> Vec<TaskView> {
     let mut tasks = snapshot_from_session(session, archive, bt_verify);
     let mut present: HashSet<String> = tasks.iter().map(|task| task.info_hash.clone()).collect();
@@ -1695,6 +1740,7 @@ fn snapshot_all(
         }
     }
     tasks.sort_by_key(|task| task.id);
+    sample_bt_traffic(session, traffic);
     tasks
 }
 
@@ -5091,6 +5137,16 @@ mod tests {
         assert!(notice.contains("损坏文件已修复"), "{notice}");
         assert_eq!(fs::read(&file_path).unwrap(), payload);
 
+        // 首次下载与修复重新下载都应计入流量统计。
+        assert_eq!(
+            engine.traffic_snapshot().total,
+            crate::traffic::TrafficTotals {
+                downloaded_bytes: (payload.len() * 2) as u64,
+                uploaded_bytes: 0,
+            },
+            "重新下载修复应累计真实下载字节"
+        );
+
         engine.verify_task(hash.clone());
         wait_for(&engine, 15, |tasks| {
             tasks.iter().any(|t| {
@@ -5163,6 +5219,14 @@ mod tests {
         assert_eq!(fs::read(&file_path).unwrap(), payload_v2);
         assert!(!file_path.with_file_name(".update-http.bin.btwind-update").exists());
         assert!(!file_path.with_file_name(".update-http.bin.btwind-old").exists());
+        assert_eq!(
+            engine.traffic_snapshot().total,
+            crate::traffic::TrafficTotals {
+                downloaded_bytes: (payload_v1.len() + payload_v2.len()) as u64,
+                uploaded_bytes: 0,
+            },
+            "更新下载应累计版本 1 + 版本 2 的真实下载字节"
+        );
 
         // 再次检查更新应为最新版本。
         engine.check_update(hash.clone());
@@ -5423,5 +5487,87 @@ mod tests {
             "大种子文件列表应完整解析，实际 {} 项",
             big_task.files.len()
         );
+    }
+
+    #[test]
+    fn http_download_counts_and_persists_traffic() {
+        let dir = TestDir::new("traffic-http-engine");
+        let payload = http_test_payload(96 * 1024);
+        let server = TestHttpServer::start(payload.clone(), "traffic-http.bin", false);
+        let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        engine.add_http(server.url(), engine.download_dir(), false);
+        wait_for(&engine, 15, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.kind == TaskKind::Http && t.status.is_completed())
+        });
+
+        let traffic = engine.traffic_snapshot();
+        assert_eq!(
+            traffic.total,
+            crate::traffic::TrafficTotals {
+                downloaded_bytes: payload.len() as u64,
+                uploaded_bytes: 0,
+            }
+        );
+        assert_eq!(traffic.today, traffic.total);
+        assert_eq!(traffic.days.len(), 1);
+        assert_eq!(traffic.months.len(), 1);
+
+        engine.flush_traffic();
+        drop(engine);
+        let reloaded = TrafficStore::load(&dir.path.join("data")).snapshot();
+        assert_eq!(
+            reloaded.total,
+            crate::traffic::TrafficTotals {
+                downloaded_bytes: payload.len() as u64,
+                uploaded_bytes: 0,
+            },
+            "退出后流量账本应持久化到数据目录"
+        );
+    }
+
+    #[test]
+    fn bt_download_counts_traffic_into_ledger() {
+        let dir = TestDir::new("traffic-bt-engine");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let downloaded_total = (seed.big.len() + seed.small.len()) as u64;
+        let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_magnet(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.magnet,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        wait_archived(&engine, &hash);
+        // 即使任务已从会话归档，会话级计数器仍保留完整字节数。
+        let _ = engine.snapshot();
+        let traffic = engine.traffic_snapshot();
+        assert!(
+            traffic.total.downloaded_bytes >= downloaded_total,
+            "BT 下载流量应不少于任务数据量：{} < {downloaded_total}",
+            traffic.total.downloaded_bytes
+        );
+        assert_eq!(traffic.total.uploaded_bytes, 0);
+        assert_eq!(traffic.today, traffic.total);
+
+        engine.flush_traffic();
+        drop(engine);
+        let reloaded = TrafficStore::load(&dir.path.join("data")).snapshot();
+        assert_eq!(reloaded.total, traffic.total);
+        seed_rt.block_on(seed.session.stop());
     }
 }

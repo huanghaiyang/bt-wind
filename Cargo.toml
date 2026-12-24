@@ -18,6 +18,7 @@ path = "src/main.rs"
 anyhow = "1.0"
 arboard = { version = "3.6", default-features = false }
 bytes = "1.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 directories = "6.0"
 eframe = { version = "0.38.1", default-features = false, features = ["glow", "default_fonts", "clipboard", "wayland", "x11"] }
 futures-util = "0.3"

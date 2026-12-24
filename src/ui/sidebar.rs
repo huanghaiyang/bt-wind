@@ -129,17 +129,34 @@ impl BtWindApp {
             theme::SIDEBAR_MUTED,
         );
         y += 22.0;
-        let settings_rect = Rect::from_min_size(pos2(item_x, y), vec2(item_w, 46.0));
-        if paint_nav_item(
-            ui,
-            settings_rect,
-            ("nav", "settings"),
-            "设置",
-            Icon::Sliders,
-            None,
-            self.page == Page::Settings,
-        ) {
-            target_page = Some(Page::Settings);
+        let system_items = [
+            NavItem {
+                page: Page::Traffic,
+                label: "流量统计",
+                icon: Icon::Traffic,
+                count: None,
+            },
+            NavItem {
+                page: Page::Settings,
+                label: "设置",
+                icon: Icon::Sliders,
+                count: None,
+            },
+        ];
+        for item in &system_items {
+            let item_rect = Rect::from_min_size(pos2(item_x, y), vec2(item_w, 46.0));
+            if paint_nav_item(
+                ui,
+                item_rect,
+                ("nav", item.label),
+                item.label,
+                item.icon,
+                item.count,
+                self.page == item.page,
+            ) {
+                target_page = Some(item.page);
+            }
+            y += 52.0;
         }
         if let Some(page) = target_page {
             self.navigate_to(page);

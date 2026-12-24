@@ -5,10 +5,14 @@
 
 use std::{fs, sync::Arc};
 
-use bt_wind::{TaskKind, TaskStatus, TaskView, UpdateState, VerifyState, engine::FileView};
+use bt_wind::{
+    DailyTraffic, MonthlyTraffic, TaskKind, TaskStatus, TaskView, TrafficSnapshot, TrafficTotals,
+    UpdateState, VerifyState, engine::FileView,
+};
 
 use super::app::{BtWindApp, Page, ToastKind};
 use super::dialogs::AddDialog;
+use super::traffic::TrafficRange;
 
 fn fake_hash(seed: u8) -> String {
     format!("{seed:02x}").repeat(20)
@@ -316,11 +320,78 @@ fn preview_torrent_bytes() -> Vec<u8> {
     torrent
 }
 
+fn fake_traffic() -> TrafficSnapshot {
+    use chrono::{Duration, Local};
+    use std::collections::BTreeMap;
+
+    let today = Local::now().date_naive();
+    let samples = [
+        (0i64, 3_214_000_000u64, 412_000_000u64),
+        (1, 1_848_000_000, 263_000_000),
+        (2, 6_920_000_000, 1_180_000_000),
+        (3, 640_000_000, 92_000_000),
+        (4, 12_450_000_000, 2_360_000_000),
+        (5, 288_000_000, 36_000_000),
+        (6, 4_106_000_000, 728_000_000),
+        (12, 985_000_000, 140_000_000),
+        (18, 2_248_000_000, 318_000_000),
+        (33, 4_580_000_000, 690_000_000),
+        (39, 1_920_000_000, 266_000_000),
+    ];
+
+    let mut days = Vec::new();
+    let mut month_map: BTreeMap<String, TrafficTotals> = BTreeMap::new();
+    let mut total = TrafficTotals::default();
+    let mut this_month = TrafficTotals::default();
+    let today_key = today.format("%Y-%m-%d").to_string();
+    let current_month = today_key[..7].to_string();
+    let mut today_totals = TrafficTotals::default();
+
+    for (offset, downloaded, uploaded) in samples {
+        let date = today - Duration::days(offset);
+        let key = date.format("%Y-%m-%d").to_string();
+        let totals = TrafficTotals {
+            downloaded_bytes: downloaded,
+            uploaded_bytes: uploaded,
+        };
+        total.downloaded_bytes += downloaded;
+        total.uploaded_bytes += uploaded;
+        let month_key = key[..7].to_string();
+        let month = month_map.entry(month_key.clone()).or_default();
+        month.downloaded_bytes += downloaded;
+        month.uploaded_bytes += uploaded;
+        if month_key == current_month {
+            this_month.downloaded_bytes += downloaded;
+            this_month.uploaded_bytes += uploaded;
+        }
+        if key == today_key {
+            today_totals = totals;
+        }
+        days.push(DailyTraffic { date: key, totals });
+    }
+
+    let months = month_map
+        .into_iter()
+        .rev()
+        .map(|(month, totals)| MonthlyTraffic { month, totals })
+        .collect();
+
+    TrafficSnapshot {
+        today: today_totals,
+        this_month,
+        total,
+        days,
+        months,
+    }
+}
+
 impl BtWindApp {
     pub(crate) fn apply_preview(&mut self, scenario: &str) {
         self.preview_static = true;
         self.quick_target_dir = None;
         self.migrate_dialog = None;
+        self.exit_confirm = false;
+        self.exit_confirmed = false;
         let download_dir = self.engine.download_dir();
         let scenario = scenario.trim().to_ascii_lowercase();
         match scenario.as_str() {
@@ -463,6 +534,20 @@ impl BtWindApp {
             }
             "magnet_empty" => {
                 self.add_dialog = Some(AddDialog::new(&download_dir));
+            }
+            "traffic" => {
+                self.page = Page::Traffic;
+                self.traffic_snapshot = fake_traffic();
+                self.traffic_range = TrafficRange::Day;
+            }
+            "traffic_month" => {
+                self.page = Page::Traffic;
+                self.traffic_snapshot = fake_traffic();
+                self.traffic_range = TrafficRange::Month;
+            }
+            "exit_confirm" => {
+                self.tasks = fake_tasks(&download_dir);
+                self.exit_confirm = true;
             }
             _ => {}
         }

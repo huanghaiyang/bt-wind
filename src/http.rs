@@ -1,6 +1,7 @@
 use crate::{
     engine::{EngineEvent, FileView, TaskKind, TaskStatus, TaskView, UpdateState, VerifyState},
     settings::{APP_VERSION, Settings},
+    traffic::TrafficStore,
     util::{
         FILE_BUSY_HINT, file_io_error, format_bytes, is_file_busy_chain, is_file_busy_error,
         move_path_blocking, retry_file_io, sha256_file_blocking, unique_file_path, unix_now,
@@ -291,6 +292,8 @@ pub(crate) struct HttpManager {
     next_id: AtomicUsize,
     settings: Arc<RwLock<Settings>>,
     events_tx: UnboundedSender<EngineEvent>,
+    /// 与引擎共享的本地流量账本：每收到一个 HTTP 数据块就累加实际下载量。
+    traffic: Arc<TrafficStore>,
 }
 
 impl HttpManager {
@@ -298,6 +301,7 @@ impl HttpManager {
         data_dir: PathBuf,
         settings: Arc<RwLock<Settings>>,
         events_tx: UnboundedSender<EngineEvent>,
+        traffic: Arc<TrafficStore>,
     ) -> Arc<Self> {
         let records_path = data_dir.join("http_tasks.json");
         let mut records: Vec<HttpRecord> = Vec::new();
@@ -350,6 +354,7 @@ impl HttpManager {
             next_id: AtomicUsize::new(max_id.saturating_add(1)),
             settings,
             events_tx,
+            traffic,
         })
     }
 
@@ -1425,6 +1430,8 @@ async fn update_transfer_loop(
         if data.is_empty() {
             continue;
         }
+        // 按实际从网络收到的字节计流量：即使随后写入失败或重试，这段流量也真实发生了。
+        manager.traffic.record_download(data.len() as u64);
         file.write_all(&data)
             .await
             .context("写入更新临时文件失败（磁盘空间不足或文件被占用）")?;
@@ -1659,6 +1666,8 @@ async fn transfer_loop(
         if data.is_empty() {
             continue;
         }
+        // 按实际从网络收到的字节计流量：即使随后写入失败或重试，这段流量也真实发生了。
+        manager.traffic.record_download(data.len() as u64);
         file.write_all(&data)
             .await
             .context("写入下载文件失败（磁盘空间不足或文件被占用）")?;

@@ -13,7 +13,7 @@ use std::{
 use bt_wind::{Engine, Settings, TaskKind};
 use eframe::egui::{
     Context, DroppedFile, DroppedFileHandle, Event, Key, Modifiers, PointerButton, Pos2, RawInput,
-    Rect, vec2,
+    Rect, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, vec2,
 };
 
 use super::{BtWindApp, app::Page, dialogs::AddTab};
@@ -74,6 +74,33 @@ impl Harness {
 
     fn idle(&mut self) {
         self.frame(vec![], vec![]);
+    }
+
+    /// 模拟点击窗口关闭按钮，返回本轮 egui 发出的视口命令。
+    fn request_close(&mut self) -> Vec<ViewportCommand> {
+        self.time += 1.0 / 60.0;
+        let mut viewports = eframe::egui::ViewportIdMap::default();
+        viewports.insert(
+            ViewportId::ROOT,
+            ViewportInfo {
+                events: vec![ViewportEvent::Close],
+                ..Default::default()
+            },
+        );
+        let input = RawInput {
+            screen_rect: Some(self.screen),
+            time: Some(self.time),
+            viewports,
+            ..Default::default()
+        };
+        let out = self.ctx.run_ui(input, |ui| self.app.show_ui(ui));
+        let commands = out
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|viewport| viewport.commands.clone())
+            .unwrap_or_default();
+        out.drop_without_applying_deltas();
+        commands
     }
 
     fn idle_frames(&mut self, count: usize) {
@@ -224,6 +251,9 @@ fn sidebar_navigation_switches_pages() {
     assert_eq!(h.app.page, Page::All);
 
     h.click(114.0, 411.0);
+    assert_eq!(h.app.page, Page::Traffic, "点击侧栏“流量统计”应切到流量统计页");
+
+    h.click(114.0, 463.0);
     assert_eq!(h.app.page, Page::Settings, "点击侧栏“设置”应切到设置页");
 
     h.click(114.0, 257.0);
@@ -311,7 +341,7 @@ fn quick_add_validates_input_and_enter_submits() {
 #[test]
 fn settings_save_updates_engine_and_reports_restart() {
     let mut h = Harness::new("settings");
-    h.click(114.0, 411.0);
+    h.click(114.0, 463.0);
     assert_eq!(h.app.page, Page::Settings);
 
     // 限速保存后立即生效，不提示重启。
@@ -665,6 +695,9 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         "migrate",
         "verify",
         "update",
+        "traffic",
+        "traffic_month",
+        "exit_confirm",
     ];
     for scenario in scenarios {
         // 重置界面状态，避免上一个场景残留。
@@ -834,4 +867,77 @@ fn http_link_downloads_and_migrates_via_ui() {
         "迁移成功应弹出提示，实际：{:?}",
         h.app.toast.as_ref().map(|toast| &toast.message)
     );
+}
+
+#[test]
+fn traffic_page_shows_recorded_http_traffic_and_switches_ranges() {
+    let mut h = Harness::new("traffic-page");
+    let payload: Vec<u8> = (0..64_000usize).map(|i| (i % 239) as u8).collect();
+    let server = FileServer::start(payload.clone(), "traffic-ui.bin");
+
+    h.click(600.0, 129.0);
+    h.type_text(&server.url);
+    h.press_key(Key::Enter);
+    h.wait_for(Duration::from_secs(15), "HTTP 直链应下载完成", |app| {
+        app.tasks.len() == 1
+            && app.pending_labels.is_empty()
+            && app.tasks[0].status.is_completed()
+    });
+
+    h.click(114.0, 411.0);
+    assert_eq!(h.app.page, Page::Traffic);
+    assert_eq!(
+        h.app.traffic_snapshot.total.downloaded_bytes,
+        payload.len() as u64,
+        "HTTP 下载应把实际接收的字节计入流量统计"
+    );
+    assert_eq!(h.app.traffic_snapshot.total.uploaded_bytes, 0);
+    assert_eq!(h.app.traffic_snapshot.days.len(), 1);
+    assert_eq!(h.app.traffic_snapshot.months.len(), 1);
+    assert_eq!(h.app.traffic_range, super::traffic::TrafficRange::Day);
+
+    // 月视图切换按钮位于流量明细面板右上角。
+    h.click(1184.0, 244.0);
+    assert_eq!(h.app.traffic_range, super::traffic::TrafficRange::Month);
+    h.click(1099.0, 244.0);
+    assert_eq!(h.app.traffic_range, super::traffic::TrafficRange::Day);
+}
+
+#[test]
+fn closing_window_requires_confirmation() {
+    let mut h = Harness::new("exit-confirm");
+
+    let commands = h.request_close();
+    assert!(h.app.exit_confirm, "点击关闭应弹出退出确认");
+    assert!(
+        commands.contains(&ViewportCommand::CancelClose),
+        "首次关闭必须取消关闭并等待用户确认"
+    );
+    assert!(!commands.contains(&ViewportCommand::Close));
+
+    // 重复点击关闭仍然停留在确认框，不会直接退出。
+    let commands = h.request_close();
+    assert!(h.app.exit_confirm);
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+
+    // Esc 取消退出，应用继续运行。
+    h.idle_frames(2);
+    h.press_key(Key::Escape);
+    assert!(!h.app.exit_confirm);
+    assert!(!h.app.exit_confirmed);
+
+    // 再次关闭并点击「退出程序」。
+    let commands = h.request_close();
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    h.idle_frames(2);
+    h.click(796.0, 479.0);
+    assert!(
+        h.app.exit_confirmed,
+        "点击「退出程序」应确认退出并发送关闭命令"
+    );
+    assert!(!h.app.exit_confirm);
+
+    // 确认后窗口管理器再次投递关闭事件时不再拦截。
+    let commands = h.request_close();
+    assert!(!commands.contains(&ViewportCommand::CancelClose));
 }

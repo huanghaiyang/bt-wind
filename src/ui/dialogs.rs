@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 use std::path::{Path, PathBuf};
 
-use bt_wind::util::format_bytes;
+use bt_wind::util::{format_bytes, format_speed};
 
 use super::{
     app::{BtWindApp, read_torrent_file},
@@ -763,6 +763,154 @@ impl BtWindApp {
             self.confirm_delete_dialog();
         } else {
             self.delete_dialog = Some(dialog);
+        }
+    }
+
+    pub(crate) fn show_exit_dialog(&mut self, ctx: &Context) {
+        if !self.exit_confirm {
+            return;
+        }
+        if widgets::modal_scrim(ctx, "exit_dialog").clicked() {
+            self.cancel_exit();
+            return;
+        }
+
+        let active = self.active_count();
+        let seeding = self.tasks.iter().filter(|task| task.seeding).count();
+        let body = if active > 0 || seeding > 0 {
+            let mut parts = Vec::new();
+            if active > 0 {
+                parts.push(format!("{active} 个任务正在下载或校验"));
+            }
+            if seeding > 0 {
+                parts.push(format!("{seeding} 个任务正在做种"));
+            }
+            format!(
+                "当前有 {}。\n当前速度：下载 {} · 上传 {}。\n\n退出后所有网络传输都会停止，任务进度与流量统计会保存到本地，下次启动自动恢复。",
+                parts.join("，"),
+                format_speed(self.total_download_bps()),
+                format_speed(self.total_upload_bps()),
+            )
+        } else {
+            "当前没有进行中的下载或上传任务。\n\n退出后会保存任务进度与流量统计，下次启动可直接继续。"
+                .to_string()
+        };
+
+        let w = 430.0_f32;
+        let mut close = false;
+        let mut confirm = false;
+        egui::Area::new(Id::unique("exit_dialog_area"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                widgets::modal_frame().show(ui, |ui| {
+                    let painter_probe = ui.painter().clone();
+                    let body_galley =
+                        painter_probe.layout(body.clone(), theme::font(13.0), theme::TEXT_SUB, w);
+                    let body_h = body_galley.size().y;
+                    let buttons_y = 64.0 + body_h + 26.0;
+                    let height = buttons_y + 40.0;
+
+                    let (rect, _) = ui.allocate_exact_size(vec2(w, height), Sense::hover());
+                    let origin = rect.min;
+                    let painter = ui.painter().clone();
+                    ui.interact(
+                        rect,
+                        ui.scope_id().with("exit_dialog_blocker"),
+                        Sense::click(),
+                    );
+
+                    // 头部
+                    let tile = Rect::from_min_size(origin, vec2(44.0, 44.0));
+                    painter.rect_filled(tile, 12, theme::PRIMARY_SOFT);
+                    icons::paint(
+                        &painter,
+                        Rect::from_center_size(tile.center(), vec2(21.0, 21.0)),
+                        Icon::Info,
+                        theme::PRIMARY,
+                        1.9,
+                    );
+                    painter.text(
+                        origin + vec2(56.0, 11.0),
+                        Align2::LEFT_CENTER,
+                        "确认退出 BT Wind？",
+                        theme::bold_font(18.5),
+                        theme::TEXT,
+                    );
+                    painter.text(
+                        origin + vec2(56.0, 34.0),
+                        Align2::LEFT_CENTER,
+                        "退出前请确认是否还有正在进行的传输",
+                        theme::font(12.5),
+                        theme::TEXT_SUB,
+                    );
+                    let close_rect = Rect::from_min_size(origin + vec2(w - 32.0, 5.0), vec2(32.0, 32.0));
+                    if widgets::icon_button_at(
+                        ui,
+                        close_rect,
+                        ui.scope_id().with("exit_dialog_close"),
+                        Icon::Close,
+                        IconButtonStyle::neutral(),
+                        "关闭（Esc）",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+
+                    // 说明正文
+                    painter.galley(origin + vec2(0.0, 64.0), body_galley, theme::TEXT_SUB);
+
+                    // 底部按钮
+                    painter.hline(
+                        origin.x..=(origin.x + w),
+                        origin.y + buttons_y - 14.0,
+                        Stroke::new(1.0, theme::BORDER),
+                    );
+                    let confirm_w = 118.0;
+                    let cancel_w = 96.0;
+                    let confirm_rect = Rect::from_min_size(
+                        origin + vec2(w - confirm_w, buttons_y),
+                        vec2(confirm_w, 40.0),
+                    );
+                    let cancel_rect = Rect::from_min_size(
+                        origin + vec2(w - confirm_w - 10.0 - cancel_w, buttons_y),
+                        vec2(cancel_w, 40.0),
+                    );
+                    if widgets::button_at(
+                        ui,
+                        cancel_rect,
+                        ui.scope_id().with("exit_cancel"),
+                        "继续使用",
+                        None,
+                        ButtonKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        close = true;
+                    }
+                    if widgets::button_at(
+                        ui,
+                        confirm_rect,
+                        ui.scope_id().with("exit_confirm"),
+                        "退出程序",
+                        Some(Icon::Close),
+                        ButtonKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        confirm = true;
+                    }
+                });
+            });
+
+        if confirm {
+            self.confirm_exit(ctx);
+        } else if close {
+            self.cancel_exit();
         }
     }
 
