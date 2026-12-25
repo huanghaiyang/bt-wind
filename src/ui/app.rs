@@ -1,13 +1,16 @@
 use eframe::egui::{self, Color32, Context, Frame, Key, Margin, Ui};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
-use bt_wind::{Engine, EngineEvent, TaskView, TrafficSnapshot};
+use bt_wind::{
+    CloseAction, Engine, EngineEvent, TaskView, TrafficSnapshot,
+};
 
 use super::{
-    dialogs::{AddDialog, AddTab, DeleteDialog, MigrateDialog},
+    dialogs::{AddDialog, AddTab, DeleteDialog, MigrateDialog, RenameDialog, SpeedDialog},
     settings::SettingsForm,
     theme,
     traffic::TrafficRange,
@@ -97,17 +100,47 @@ pub struct BtWindApp {
     /// 仅用于预览拖放遮罩：强制显示拖放提示层。
     #[cfg(debug_assertions)]
     pub(crate) preview_drop_overlay: bool,
+    /// 任务重命名 / 单任务限速弹窗。
+    pub(crate) rename_dialog: Option<RenameDialog>,
+    pub(crate) speed_dialog: Option<SpeedDialog>,
+    /// 批量管理模式与已选任务。
+    pub(crate) multi_select_mode: bool,
+    pub(crate) multi_selected: HashSet<String>,
+    pub(crate) batch_delete_confirm: bool,
+    /// 拖拽排序状态。
+    pub(crate) dragging_task: Option<String>,
+    pub(crate) drag_target: Option<String>,
+    /// 与引擎设置同步的任务排序列表。
+    pub(crate) task_order: Vec<String>,
+    /// 当前界面主题是否为深色。
+    pub(crate) dark_mode: bool,
+    /// 设置保存后待应用的界面主题。
+    pub(crate) pending_theme: Option<bool>,
+    /// Windows 托盘图标与任务栏进度。
+    pub(crate) tray: Option<bt_wind::win_shell::TrayHandle>,
+    pub(crate) taskbar: Option<bt_wind::win_shell::TaskbarProgress>,
+    pub(crate) taskbar_attached: bool,
+    /// 窗口已最小化到系统托盘。
+    pub(crate) hidden_to_tray: bool,
+    /// 流量统计页清空统计的二次确认状态。
+    pub(crate) traffic_clear_armed: bool,
+    /// 仅用于预览：设置页初始滚动偏移。
+    pub(crate) preview_settings_scroll: f32,
 }
 
 impl BtWindApp {
     pub fn new(cc: &eframe::CreationContext<'_>, engine: Engine) -> Self {
-        Self::from_engine(&cc.egui_ctx, engine)
+        let mut app = Self::from_engine(&cc.egui_ctx, engine);
+        let settings = app.engine.settings();
+        app.tray = bt_wind::win_shell::TrayHandle::start(settings.tray_enabled);
+        app
     }
 
     pub(crate) fn from_engine(ctx: &Context, engine: Engine) -> Self {
-        theme::install(ctx);
-        bt_wind::util::startup_profile("ui.from_engine.theme_installed");
         let settings = engine.settings();
+        let dark_mode = settings.theme.is_dark();
+        theme::install(ctx, dark_mode);
+        bt_wind::util::startup_profile("ui.from_engine.theme_installed");
         let active_listen_port = engine.listening_port();
         let tasks = engine.cached_snapshot();
         let traffic_snapshot = engine.traffic_snapshot();
@@ -116,6 +149,8 @@ impl BtWindApp {
             boot_listen_port: settings.listen_port,
             boot_dht_enabled: settings.dht_enabled,
             settings_form: SettingsForm::from_settings(&settings),
+            task_order: settings.task_order.clone(),
+            dark_mode,
             engine,
             tasks,
             page: Page::All,
@@ -126,6 +161,20 @@ impl BtWindApp {
             add_dialog: None,
             delete_dialog: None,
             migrate_dialog: None,
+            rename_dialog: None,
+            speed_dialog: None,
+            multi_select_mode: false,
+            multi_selected: HashSet::new(),
+            batch_delete_confirm: false,
+            dragging_task: None,
+            drag_target: None,
+            pending_theme: None,
+            tray: None,
+            taskbar: None,
+            taskbar_attached: false,
+            hidden_to_tray: false,
+            traffic_clear_armed: false,
+            preview_settings_scroll: 0.0,
             traffic_snapshot,
             traffic_range: TrafficRange::Day,
             exit_confirm: false,
@@ -156,6 +205,9 @@ impl BtWindApp {
     }
 
     pub(crate) fn navigate_to(&mut self, page: Page) {
+        if self.page == Page::Traffic && page != Page::Traffic {
+            self.traffic_clear_armed = false;
+        }
         if page == Page::Settings && self.page != Page::Settings {
             self.settings_form = SettingsForm::from_settings(&self.engine.settings());
         }
@@ -192,9 +244,8 @@ impl BtWindApp {
 
     pub(crate) fn filtered_tasks(&self) -> Vec<TaskView> {
         let query = self.search.trim().to_lowercase();
-        let mut tasks: Vec<TaskView> = self
-            .tasks
-            .iter()
+        self.ordered_tasks()
+            .into_iter()
             .filter(|task| match self.page {
                 Page::All | Page::Settings | Page::Traffic => true,
                 Page::Downloading => task.status.is_active(),
@@ -207,13 +258,77 @@ impl BtWindApp {
                 } else {
                     task.name.to_lowercase().contains(&query)
                         || task.info_hash.to_lowercase().contains(&query)
+                        || task.url.to_lowercase().contains(&query)
                 }
             })
-            .cloned()
+            .collect()
+    }
+
+    fn update_taskbar(&self) {
+        let Some(taskbar) = &self.taskbar else {
+            return;
+        };
+        use bt_wind::win_shell::{
+            TASKBAR_INDETERMINATE, TASKBAR_NOPROGRESS, TASKBAR_NORMAL, TASKBAR_PAUSED,
+        };
+        let active: Vec<&TaskView> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                !t.finished
+                    && !t.queued
+                    && matches!(
+                        t.status,
+                        bt_wind::TaskStatus::Downloading
+                            | bt_wind::TaskStatus::Checking
+                            | bt_wind::TaskStatus::FetchingMetadata
+                    )
+            })
             .collect();
-        // 新添加的任务始终显示在最上方。
-        tasks.sort_by_key(|task| std::cmp::Reverse(task.id));
-        tasks
+        if active.is_empty() {
+            let has_paused = self
+                .tasks
+                .iter()
+                .any(|t| !t.finished && !t.queued && t.status.is_paused());
+            taskbar.set_state(if has_paused {
+                TASKBAR_PAUSED
+            } else {
+                TASKBAR_NOPROGRESS
+            });
+            return;
+        }
+        let total: u64 = active.iter().map(|t| t.total_bytes).sum();
+        let done: u64 = active.iter().map(|t| t.progress_bytes).sum();
+        if total > 0 {
+            taskbar.set_state(TASKBAR_NORMAL);
+            taskbar.set_progress(done.min(total), total);
+        } else {
+            taskbar.set_state(TASKBAR_INDETERMINATE);
+        }
+    }
+
+    /// 把窗口位置与大小写入数据目录，供下次启动恢复。
+    pub(crate) fn save_window_state(&self, ctx: &Context) {
+        if self.preview_static {
+            return;
+        }
+        let info = ctx.input(|i| i.viewport().clone());
+        let (rect, inner) = (info.outer_rect, info.inner_rect);
+        if let (Some(outer), Some(inner)) = (rect, inner) {
+            if inner.width() >= 400.0
+                && inner.height() >= 300.0
+                && outer.min.x > -10000.0
+                && outer.min.y > -10000.0
+            {
+                let state = bt_wind::WindowState {
+                    width: inner.width(),
+                    height: inner.height(),
+                    x: outer.min.x,
+                    y: outer.min.y,
+                };
+                state.save(self.engine.data_dir());
+            }
+        }
     }
 
     fn refresh_tasks(&mut self, force: bool) {
@@ -225,21 +340,35 @@ impl BtWindApp {
             self.traffic_snapshot = self.engine.traffic_snapshot();
             self.last_refresh = Instant::now();
             self.force_refresh = false;
+            let existing: HashSet<String> =
+                self.tasks.iter().map(|t| t.info_hash.clone()).collect();
+            self.multi_selected.retain(|hash| existing.contains(hash));
             if let Some(hash) = self.selected_hash.as_deref() {
-                if !self.tasks.iter().any(|t| t.info_hash == hash) {
+                if !existing.contains(hash) {
                     self.selected_hash = None;
                 }
             }
             if let Some(target) = self.delete_dialog.as_ref() {
-                if !self.tasks.iter().any(|t| t.info_hash == target.hash) {
+                if !existing.contains(&target.hash) {
                     self.delete_dialog = None;
                 }
             }
             if let Some(target) = self.migrate_dialog.as_ref() {
-                if !self.tasks.iter().any(|t| t.info_hash == target.hash) {
+                if !existing.contains(&target.hash) {
                     self.migrate_dialog = None;
                 }
             }
+            if let Some(target) = self.rename_dialog.as_ref() {
+                if !existing.contains(&target.hash) {
+                    self.rename_dialog = None;
+                }
+            }
+            if let Some(target) = self.speed_dialog.as_ref() {
+                if !existing.contains(&target.hash) {
+                    self.speed_dialog = None;
+                }
+            }
+            self.update_taskbar();
         }
     }
 
@@ -293,6 +422,14 @@ impl BtWindApp {
                     self.toast(format!("{action}失败：{message}"), ToastKind::Error);
                 }
                 EngineEvent::Notice { message } => {
+                    let completed_notice = message.starts_with("下载完成")
+                        || message.starts_with("重新下载完成")
+                        || message.starts_with("更新完成");
+                    if completed_notice && self.engine.settings().notify_on_complete {
+                        if let Some(tray) = &self.tray {
+                            tray.notify("BT Wind · 下载完成", &message);
+                        }
+                    }
                     let kind = if message.starts_with("下载完成")
                         || message.starts_with("已迁移")
                         || message.starts_with("重新下载完成")
@@ -317,15 +454,60 @@ impl BtWindApp {
         }
     }
 
-    /// 拦截窗口关闭请求：首次关闭只弹出确认框，不直接退出；确认后放行。
+    /// 拦截窗口关闭请求：按设置弹出退出确认、最小化到托盘或直接退出。
     fn handle_close_request(&mut self, ctx: &Context) {
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if !close_requested || self.exit_confirmed {
             return;
         }
-        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        self.exit_confirm = true;
-        ctx.request_repaint();
+        let settings = self.engine.settings();
+        match settings.close_action {
+            CloseAction::Exit => {
+                self.save_window_state(ctx);
+                self.engine.flush_traffic();
+                if let Some(tray) = &self.tray {
+                    tray.set_enabled(false);
+                }
+                self.tray = None;
+                self.exit_confirmed = true;
+            }
+            CloseAction::MinimizeToTray if settings.tray_enabled && self.tray.is_some() => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.save_window_state(ctx);
+                self.hidden_to_tray = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                ctx.request_repaint();
+            }
+            _ => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.exit_confirm = true;
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    /// 处理托盘图标点击“显示主窗口”与菜单“退出 BT Wind”。
+    fn handle_tray_requests(&mut self, ctx: &Context) {
+        if self.preview_static {
+            return;
+        }
+        if self.tray.is_some() {
+            // 托盘菜单的“显示主窗口 / 退出”通过原子标志传递，需要周期性唤醒事件循环。
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+        if bt_wind::win_shell::take_show_request() {
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if bt_wind::win_shell::take_exit_request() && !self.exit_confirmed {
+            self.hidden_to_tray = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.exit_confirm = true;
+        }
     }
 
     /// 用户取消退出：关闭确认框，应用继续运行。
@@ -333,12 +515,16 @@ impl BtWindApp {
         self.exit_confirm = false;
     }
 
-    /// 用户确认退出：先落盘流量账本，再通知窗口关闭。
+    /// 用户确认退出：保存窗口状态并落盘流量账本，再通知窗口关闭。
     pub(crate) fn confirm_exit(&mut self, ctx: &Context) {
         if self.exit_confirmed {
             return;
         }
+        self.save_window_state(ctx);
         self.engine.flush_traffic();
+        if let Some(tray) = &self.tray {
+            tray.set_enabled(false);
+        }
         self.exit_confirm = false;
         self.exit_confirmed = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -508,6 +694,14 @@ impl BtWindApp {
                 }
             }
             AddTab::Torrent => {
+                let only_files = match dialog.only_files() {
+                    Ok(list) => list,
+                    Err(message) => {
+                        dialog.error = Some(message);
+                        self.add_dialog = Some(dialog);
+                        return;
+                    }
+                };
                 let Some(bytes) = dialog.torrent_bytes.take() else {
                     dialog.error = Some("请先选择一个 .torrent 种子文件".to_string());
                     self.add_dialog = Some(dialog);
@@ -518,7 +712,7 @@ impl BtWindApp {
                     .clone()
                     .unwrap_or_else(|| "种子文件".to_string());
                 self.page = Page::All;
-                let job_id = self.engine.add_torrent(bytes, target_dir, !dialog.start_now);
+                let job_id = self.engine.add_torrent_with_files(bytes, target_dir, !dialog.start_now, only_files);
                 self.push_pending_job(job_id, format!("正在解析种子：{name}"));
             }
         }
@@ -610,18 +804,30 @@ impl BtWindApp {
             && self.add_dialog.is_none()
             && self.delete_dialog.is_none()
             && self.migrate_dialog.is_none()
+            && self.rename_dialog.is_none()
+            && self.speed_dialog.is_none()
+            && !self.batch_delete_confirm
         {
             self.open_add_dialog(None);
         }
         if escape {
             if self.exit_confirm {
                 self.cancel_exit();
+            } else if self.rename_dialog.is_some() {
+                self.rename_dialog = None;
+            } else if self.speed_dialog.is_some() {
+                self.speed_dialog = None;
+            } else if self.batch_delete_confirm {
+                self.batch_delete_confirm = false;
             } else if self.add_dialog.is_some() {
                 self.add_dialog = None;
             } else if self.delete_dialog.is_some() {
                 self.delete_dialog = None;
             } else if self.migrate_dialog.is_some() {
                 self.migrate_dialog = None;
+            } else if self.multi_select_mode {
+                self.multi_select_mode = false;
+                self.multi_selected.clear();
             } else if self.selected_hash.is_some() {
                 self.selected_hash = None;
             } else if matches!(self.page, Page::Settings | Page::Traffic) {
@@ -636,6 +842,9 @@ impl BtWindApp {
             || self.exit_confirm
             || self.delete_dialog.is_some()
             || self.migrate_dialog.is_some()
+            || self.rename_dialog.is_some()
+            || self.speed_dialog.is_some()
+            || self.batch_delete_confirm
         {
             return;
         }
@@ -689,14 +898,14 @@ impl BtWindApp {
                 painter.rect_stroke(
                     inset,
                     24,
-                    egui::Stroke::new(2.0, theme::SIDEBAR_ACCENT),
+                    egui::Stroke::new(2.0, theme::SIDEBAR_ACCENT()),
                     egui::StrokeKind::Inside,
                 );
                 let icon_rect = egui::Rect::from_center_size(
                     egui::pos2(inset.center().x, inset.center().y - 44.0),
                     egui::vec2(56.0, 56.0),
                 );
-                painter.rect_filled(icon_rect, 18, theme::PRIMARY);
+                painter.rect_filled(icon_rect, 18, theme::PRIMARY());
                 super::icons::paint(
                     painter,
                     icon_rect.shrink(15.0),
@@ -732,10 +941,10 @@ impl BtWindApp {
             ui.spacing_mut().item_spacing = egui::vec2(8.0, 0.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(0.0, 3.0);
-                ui.label(theme::bold(title, 26.0, theme::TEXT));
+                ui.label(theme::bold(title, 26.0, theme::TEXT()));
                 // 详情面板打开或窗口较窄时隐藏副标题，避免挤压搜索框与操作按钮。
                 if width >= 640.0 {
-                    ui.label(theme::text(subtitle, 13.0, theme::TEXT_SUB));
+                    ui.label(theme::text(subtitle, 13.0, theme::TEXT_SUB()));
                 }
             });
 
@@ -749,11 +958,11 @@ impl BtWindApp {
                 // 搜索框（图标 + 透明输入框）
                 let (search_rect, _) =
                     ui.allocate_exact_size(egui::vec2(search_w, 38.0), egui::Sense::hover());
-                ui.painter().rect_filled(search_rect, 10, theme::SURFACE);
+                ui.painter().rect_filled(search_rect, 10, theme::SURFACE());
                 ui.painter().rect_stroke(
                     search_rect,
                     10,
-                    egui::Stroke::new(1.0, theme::BORDER),
+                    egui::Stroke::new(1.0, theme::BORDER()),
                     egui::StrokeKind::Inside,
                 );
                 super::icons::paint(
@@ -763,7 +972,7 @@ impl BtWindApp {
                         egui::vec2(15.0, 15.0),
                     ),
                     super::icons::Icon::Search,
-                    theme::TEXT_MUTED,
+                    theme::TEXT_MUTED(),
                     1.7,
                 );
                 let input_rect = egui::Rect::from_min_max(
@@ -778,14 +987,14 @@ impl BtWindApp {
                         .frame(Frame::NONE)
                         .margin(Margin::same(0))
                         .desired_width(f32::INFINITY)
-                        .hint_text(theme::text("搜索任务", 13.5, theme::TEXT_MUTED))
+                        .hint_text(theme::text("搜索任务", 13.5, theme::TEXT_MUTED()))
                         .font(theme::font(13.5)),
                 );
                 if resp.has_focus() {
                     ui.painter().rect_stroke(
                         search_rect,
                         10,
-                        egui::Stroke::new(1.5, theme::PRIMARY),
+                        egui::Stroke::new(1.5, theme::PRIMARY()),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -818,7 +1027,7 @@ impl BtWindApp {
             return;
         };
         let (accent, icon) = match toast.kind {
-            ToastKind::Success => (theme::TEAL, super::icons::Icon::CheckCircle),
+            ToastKind::Success => (theme::TEAL(), super::icons::Icon::CheckCircle),
             ToastKind::Error => (Color32::from_rgb(255, 122, 126), super::icons::Icon::Alert),
             ToastKind::Info => (Color32::from_rgb(122, 170, 255), super::icons::Icon::Info),
         };
@@ -867,7 +1076,11 @@ impl BtWindApp {
             bt_wind::util::startup_profile("ui.first_frame.start");
         }
 
+        if let Some(dark) = self.pending_theme.take() {
+            theme::apply(&ctx, dark);
+        }
         self.handle_close_request(&ctx);
+        self.handle_tray_requests(&ctx);
         self.handle_shortcuts(&ctx);
         self.handle_dropped_files(&ctx);
         if !self.preview_static {
@@ -888,7 +1101,7 @@ impl BtWindApp {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(theme::SIDEBAR_BG)
+                    .fill(theme::SIDEBAR_BG())
                     .inner_margin(Margin::same(0)),
             )
             .show(ui, |ui| {
@@ -904,7 +1117,7 @@ impl BtWindApp {
                 .show_separator_line(false)
                 .frame(
                     Frame::new()
-                        .fill(theme::SURFACE)
+                        .fill(theme::SURFACE())
                         .inner_margin(Margin::same(0)),
                 )
                 .show(ui, |ui| {
@@ -915,7 +1128,7 @@ impl BtWindApp {
         egui::CentralPanel::default()
             .frame(
                 Frame::new()
-                    .fill(theme::BG)
+                    .fill(theme::BG())
                     .inner_margin(Margin::same(0)),
             )
             .show(ui, |ui| {
@@ -929,6 +1142,9 @@ impl BtWindApp {
         self.show_add_dialog(&ctx);
         self.show_delete_dialog(&ctx);
         self.show_migrate_dialog(&ctx);
+        self.show_rename_dialog(&ctx);
+        self.show_speed_dialog(&ctx);
+        self.show_batch_delete_dialog(&ctx);
         self.show_exit_dialog(&ctx);
         self.show_toast(&ctx);
         self.show_drop_overlay(&ctx);
@@ -946,12 +1162,35 @@ impl BtWindApp {
 }
 
 impl eframe::App for BtWindApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        if !self.taskbar_attached {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(handle) = frame.window_handle() {
+                if let RawWindowHandle::Win32(win32) = handle.as_raw() {
+                    self.taskbar = bt_wind::win_shell::TaskbarProgress::attach(win32.hwnd.get() as isize);
+                    self.taskbar_attached = true;
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.taskbar_attached = true;
+        }
+        let _ = frame;
         self.show_ui(ui);
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        theme::BG.to_normalized_gamma_f32()
+        theme::BG().to_normalized_gamma_f32()
+    }
+}
+
+impl Drop for BtWindApp {
+    fn drop(&mut self) {
+        if let Some(tray) = &self.tray {
+            tray.set_enabled(false);
+        }
     }
 }
 

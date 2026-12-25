@@ -1,18 +1,22 @@
 use crate::{
     engine::{EngineEvent, FileView, TaskKind, TaskStatus, TaskView, UpdateState, VerifyState},
-    settings::{APP_VERSION, Settings},
+    settings::{APP_VERSION, AfterComplete, ProxyMode, Settings},
     traffic::TrafficStore,
     util::{
         FILE_BUSY_HINT, file_io_error, format_bytes, is_file_busy_chain, is_file_busy_error,
-        move_path_blocking, retry_file_io, sha256_file_blocking, unique_file_path, unix_now,
+        move_path_blocking, perform_after_complete, retry_file_io, sha256_file_blocking,
+        unique_file_path, unix_now,
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use percent_encoding::percent_decode_str;
 use reqwest::{
-    Client, StatusCode,
-    header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, HeaderMap, RANGE},
+    Client, Proxy, StatusCode,
+    header::{
+        CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_RANGE, COOKIE, HeaderMap, HeaderValue, RANGE,
+        REFERER, USER_AGENT,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,9 +29,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncSeekExt, AsyncWriteExt, SeekFrom},
     sync::mpsc::UnboundedSender,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
 };
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -41,6 +45,162 @@ const READ_TIMEOUT: Duration = Duration::from_secs(90);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// 读取系统代理（环境变量优先，其次 Windows 注册表中的 Internet Settings）。
+fn system_proxy_url() -> Option<String> {
+    for key in [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let output = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+                "/v",
+                "ProxyServer",
+            ])
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let raw = text
+            .lines()
+            .find(|line| line.contains("ProxyServer"))?
+            .split("REG_SZ")
+            .nth(1)?
+            .trim();
+        if raw.is_empty() {
+            return None;
+        }
+        // 可能是 `host:port`，也可能是 `http=host:port;https=host:port` 形式。
+        if raw.contains('=') {
+            let mut http = None;
+            let mut https = None;
+            for part in raw.split(';') {
+                let Some((scheme, addr)) = part.split_once('=') else {
+                    continue;
+                };
+                if scheme.eq_ignore_ascii_case("https") {
+                    https = Some(addr.trim().to_string());
+                } else if scheme.eq_ignore_ascii_case("http") {
+                    http = Some(addr.trim().to_string());
+                }
+            }
+            let addr = https.or(http)?;
+            if addr.starts_with("http://") || addr.starts_with("socks") {
+                return Some(addr);
+            }
+            return Some(format!("http://{addr}"));
+        }
+        if raw.starts_with("http://") || raw.starts_with("socks") {
+            return Some(raw.to_string());
+        }
+        return Some(format!("http://{raw}"));
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn build_client(settings: &Settings) -> Client {
+    let mut headers = HeaderMap::new();
+    let ua = if settings.custom_user_agent.trim().is_empty() {
+        format!("BT Wind/{APP_VERSION}")
+    } else {
+        settings.custom_user_agent.trim().to_string()
+    };
+    if let Ok(value) = HeaderValue::from_str(&ua) {
+        headers.insert(USER_AGENT, value);
+    }
+    if !settings.custom_referer.trim().is_empty() {
+        if let Ok(value) = HeaderValue::from_str(settings.custom_referer.trim()) {
+            headers.insert(REFERER, value);
+        }
+    }
+    if !settings.custom_cookie.trim().is_empty() {
+        if let Ok(value) = HeaderValue::from_str(settings.custom_cookie.trim()) {
+            headers.insert(COOKIE, value);
+        }
+    }
+    let mut builder = Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .default_headers(headers);
+    match settings.proxy_mode {
+        ProxyMode::Direct => {
+            builder = builder.no_proxy();
+        }
+        ProxyMode::Manual => {
+            let url = settings.proxy_url.trim();
+            if !url.is_empty() {
+                match Proxy::all(url) {
+                    Ok(proxy) => builder = builder.proxy(proxy),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "手动代理地址无效，已回退直连");
+                        builder = builder.no_proxy();
+                    }
+                }
+            }
+        }
+        ProxyMode::System => {
+            if let Some(url) = system_proxy_url() {
+                match Proxy::all(&url) {
+                    Ok(proxy) => builder = builder.proxy(proxy),
+                    Err(err) => {
+                        tracing::warn!(error = %err, proxy = %url, "系统代理地址无效，已忽略");
+                    }
+                }
+            }
+        }
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
+}
+
+fn read_timeout_for(manager: &HttpManager) -> Duration {
+    let secs = manager
+        .settings
+        .read()
+        .map(|s| s.timeout_secs.clamp(10, 600))
+        .unwrap_or(90);
+    Duration::from_secs(secs)
+}
+
+fn max_retries_for(manager: &HttpManager) -> u64 {
+    manager
+        .settings
+        .read()
+        .map(|s| s.max_retries.min(10))
+        .unwrap_or(3)
+}
+
+/// 当前对该任务生效的下载限速（KiB/s，0 表示不限）。
+fn effective_download_limit_kib(manager: &HttpManager, task: &HttpTask) -> u64 {
+    let per_task = lock(&task.record).speed_limit_kib;
+    if per_task > 0 {
+        per_task
+    } else {
+        manager
+            .settings
+            .read()
+            .map(|s| s.effective_limits().0)
+            .unwrap_or(0)
+    }
 }
 
 const FILE_RETRY_DELAYS_MS: [u64; 7] = [50, 100, 150, 250, 350, 500, 700];
@@ -83,6 +243,16 @@ async fn open_file_with_retry(path: &Path, append: bool) -> io::Result<tokio::fs
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub(crate) struct SegmentRecord {
+    /// 分段起始偏移（含）。
+    pub start: u64,
+    /// 分段结束偏移（不含）。
+    pub end: u64,
+    /// 已按顺序写入该分段的字节数。
+    pub downloaded: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HttpRecord {
     pub id: usize,
@@ -104,6 +274,12 @@ pub(crate) struct HttpRecord {
     pub etag: Option<String>,
     #[serde(default)]
     pub last_modified: Option<String>,
+    /// 单任务限速（KiB/s）；0 表示跟随全局/计划限速。
+    #[serde(default)]
+    pub speed_limit_kib: u64,
+    /// 多连接分段下载的断点信息；为空表示未使用分段或单连接续传。
+    #[serde(default)]
+    pub segments: Vec<SegmentRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +456,8 @@ impl HttpTask {
             migrating: false,
             verify,
             update,
+            queued: false,
+            speed_limit_kib: rec.speed_limit_kib,
         }
     }
 }
@@ -287,7 +465,7 @@ impl HttpTask {
 pub(crate) struct HttpManager {
     data_dir: PathBuf,
     records_path: PathBuf,
-    client: Client,
+    client: RwLock<Client>,
     tasks: Mutex<Vec<Arc<HttpTask>>>,
     next_id: AtomicUsize,
     settings: Arc<RwLock<Settings>>,
@@ -340,22 +518,79 @@ impl HttpManager {
             }
         }
 
-        let client = Client::builder()
-            .user_agent(format!("BT Wind/{APP_VERSION}"))
-            .connect_timeout(Duration::from_secs(20))
-            .build()
-            .unwrap_or_else(|_| Client::new());
+        let initial_settings = settings.read().map(|s| s.clone()).unwrap_or_default();
+        let client = build_client(&initial_settings);
 
         Arc::new(Self {
             data_dir,
             records_path,
-            client,
+            client: RwLock::new(client),
             tasks: Mutex::new(tasks),
             next_id: AtomicUsize::new(max_id.saturating_add(1)),
             settings,
             events_tx,
             traffic,
         })
+    }
+
+    /// 当前 HTTP 客户端（内部为 Arc，克隆开销很低）。
+    fn client(&self) -> Client {
+        self.client
+            .read()
+            .map(|guard| guard.clone())
+            .unwrap_or_else(|err| err.into_inner().clone())
+    }
+
+    pub(crate) fn client_handle(&self) -> Client {
+        self.client()
+    }
+
+    /// 设置变更后重建 HTTP 客户端（代理、UA、Referer、Cookie、连接设置）。
+    pub(crate) fn rebuild_client(&self) {
+        let settings = self.settings.read().map(|s| s.clone()).unwrap_or_default();
+        let client = build_client(&settings);
+        if let Ok(mut guard) = self.client.write() {
+            *guard = client;
+        }
+    }
+
+    /// 设置单个 HTTP 任务的限速（KiB/s，0 表示跟随全局）。
+    pub(crate) async fn set_speed_limit(&self, info_hash: &str, limit_kib: u64) -> Result<()> {
+        let task = self
+            .find(info_hash)
+            .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
+        let limit_kib = limit_kib.min(crate::settings::MAX_LIMIT_KIB);
+        {
+            let mut rec = lock(&task.record);
+            rec.speed_limit_kib = limit_kib;
+        }
+        self.persist();
+        Ok(())
+    }
+
+    /// 读取某个任务的当前限速（KiB/s）。
+    pub(crate) fn task_speed_limit(&self, info_hash: &str) -> Option<u64> {
+        let task = self.find(info_hash)?;
+        Some(lock(&task.record).speed_limit_kib)
+    }
+
+    /// 统计当前处于下载中的 HTTP 任务数量（用于并发队列调度）。
+    pub(crate) fn active_count(&self) -> usize {
+        let tasks: Vec<Arc<HttpTask>> = lock(&self.tasks).clone();
+        tasks
+            .iter()
+            .filter(|task| matches!(&*lock(&task.phase), HttpPhase::Downloading))
+            .count()
+    }
+
+    /// 列出所有未完成且未暂停的 HTTP 任务（用于调度器）。
+    pub(crate) fn active_hashes(&self) -> Vec<String> {
+        let tasks: Vec<Arc<HttpTask>> = lock(&self.tasks).clone();
+        tasks
+            .iter()
+            .filter(|task| matches!(&*lock(&task.phase), HttpPhase::Downloading))
+            .map(|task| task.info_hash())
+            .collect()
     }
 
     pub(crate) fn contains(&self, info_hash: &str) -> bool {
@@ -773,6 +1008,7 @@ impl HttpManager {
             rec.error = None;
             rec.downloaded_bytes = 0;
             rec.total_bytes = total;
+            rec.segments.clear();
         }
         self.persist();
         start_download(self, &task);
@@ -1001,7 +1237,30 @@ async fn run_download(
     token: CancellationToken,
     seq: u64,
 ) {
-    let result = transfer_loop(&manager, &task, &token, seq).await;
+    let mut result = transfer_loop(&manager, &task, &token, seq).await;
+    let mut retry = 0u64;
+    while let Err(err) = &result {
+        if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
+            break;
+        }
+        let text = format!("{err:#}");
+        let retryable = !text.contains("HTTP 4")
+            && !text.contains("已取消")
+            && !text.contains("磁盘")
+            && !text.contains("写入下载文件失败");
+        if !retryable || retry >= max_retries_for(&manager) {
+            break;
+        }
+        retry += 1;
+        tracing::warn!(attempt = retry, error = %text, "HTTP 下载失败，准备自动重试");
+        *lock(&task.phase) = HttpPhase::Downloading;
+        let delay = Duration::from_secs(retry.min(5));
+        tokio::select! {
+            _ = token.cancelled() => break,
+            _ = tokio::time::sleep(delay) => {}
+        }
+        result = transfer_loop(&manager, &task, &token, seq).await;
+    }
     if token.is_cancelled() || task.run_seq.load(Ordering::SeqCst) != seq {
         return;
     }
@@ -1016,7 +1275,7 @@ async fn run_download(
             task.speed_bps.store(0, Ordering::Relaxed);
             let was_repairing = matches!(&*lock(&task.verify), VerifyState::Repairing { .. });
             let file_path = lock(&task.record).file_path.clone();
-            let sha256 = compute_sha256(file_path).await.ok();
+            let sha256 = compute_sha256(file_path.clone()).await.ok();
             let name = {
                 let mut rec = lock(&task.record);
                 rec.total_bytes = total;
@@ -1024,6 +1283,7 @@ async fn run_download(
                 rec.completed = true;
                 rec.paused = false;
                 rec.error = None;
+                rec.segments.clear();
                 if let Some(sha) = sha256 {
                     rec.sha256 = Some(sha);
                 }
@@ -1043,6 +1303,22 @@ async fn run_download(
                 format!("下载完成：{name}")
             };
             let _ = manager.events_tx.send(EngineEvent::Notice { message });
+            if !was_repairing {
+                let action = manager
+                    .settings
+                    .read()
+                    .map(|s| s.after_complete)
+                    .unwrap_or(AfterComplete::None);
+                let path_for_action = file_path.clone();
+                let action_manager = manager.clone();
+                tokio::task::spawn_blocking(move || {
+                    if let Some(detail) = perform_after_complete(action, &path_for_action) {
+                        let _ = action_manager
+                            .events_tx
+                            .send(EngineEvent::Notice { message: detail });
+                    }
+                });
+            }
         }
         Err(err) => {
             task.speed_bps.store(0, Ordering::Relaxed);
@@ -1374,7 +1650,7 @@ async fn update_transfer_loop(
     let _ = remove_file_with_retry(temp_path).await;
     let response = tokio::select! {
         _ = token.cancelled() => bail!("已取消"),
-        res = tokio::time::timeout(RESPONSE_TIMEOUT, manager.client.get(url).send()) => match res {
+        res = tokio::time::timeout(RESPONSE_TIMEOUT, manager.client().get(url).send()) => match res {
             Err(_) => bail!("连接更新服务器超时"),
             Ok(Err(err)) => bail!("请求更新地址失败：{err}"),
             Ok(Ok(resp)) => resp,
@@ -1409,6 +1685,8 @@ async fn update_transfer_loop(
         .map_err(|err| anyhow!(file_io_error("无法创建更新临时文件", temp_path, &err)))?;
     let mut stream = response.bytes_stream();
     let mut downloaded = 0u64;
+    let task_name = lock(&task.record).name.clone();
+    let read_timeout = read_timeout_for(manager);
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
     let mut speed_start = Instant::now();
@@ -1416,10 +1694,13 @@ async fn update_transfer_loop(
     loop {
         let next = tokio::select! {
             _ = token.cancelled() => bail!("已取消"),
-            res = tokio::time::timeout(READ_TIMEOUT, stream.next()) => res,
+            res = tokio::time::timeout(read_timeout, stream.next()) => res,
         };
         let data = match next {
-            Err(_) => bail!("读取更新数据超时（90 秒没有收到新数据）"),
+            Err(_) => bail!(
+                "读取更新数据超时（{} 秒没有收到新数据）",
+                read_timeout.as_secs()
+            ),
             Ok(None) => break,
             Ok(Some(Err(err))) => bail!("更新连接中断：{err}"),
             Ok(Some(Ok(bytes))) => bytes,
@@ -1431,7 +1712,9 @@ async fn update_transfer_loop(
             continue;
         }
         // 按实际从网络收到的字节计流量：即使随后写入失败或重试，这段流量也真实发生了。
-        manager.traffic.record_download(data.len() as u64);
+        manager
+            .traffic
+            .record_http_download(&task_name, data.len() as u64);
         file.write_all(&data)
             .await
             .context("写入更新临时文件失败（磁盘空间不足或文件被占用）")?;
@@ -1445,11 +1728,7 @@ async fn update_transfer_loop(
             speed_start = now;
             speed_bytes = downloaded;
         }
-        let limit_kib = manager
-            .settings
-            .read()
-            .map(|settings| settings.download_limit_kib)
-            .unwrap_or(0);
+        let limit_kib = effective_download_limit_kib(manager, task);
         if limit_kib > 0 {
             if window_start.elapsed() >= Duration::from_secs(1) {
                 window_start = Instant::now();
@@ -1485,6 +1764,573 @@ async fn update_transfer_loop(
     Ok((downloaded, total, etag, last_modified))
 }
 
+/// 启用多连接分段下载的最小文件大小。
+const MIN_SEGMENTED_BYTES: u64 = 256 * 1024;
+/// 每个分段的最小字节数，避免小文件被切得过碎。
+const MIN_SEGMENT_SIZE: u64 = 64 * 1024;
+
+async fn open_rw_with_retry(path: &Path) -> io::Result<tokio::fs::File> {
+    let mut attempt = 0usize;
+    loop {
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .read(true)
+            .open(path)
+            .await
+        {
+            Ok(file) => return Ok(file),
+            Err(err) if is_file_busy_error(&err) && attempt < FILE_RETRY_DELAYS_MS.len() => {
+                tokio::time::sleep(Duration::from_millis(FILE_RETRY_DELAYS_MS[attempt])).await;
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// 多连接共享的令牌桶式限速器：各分段在写入数据块前预约发送时间。
+struct SharedThrottle {
+    limit_bps: AtomicU64,
+    next_at: Mutex<Instant>,
+}
+
+impl SharedThrottle {
+    fn new(limit_kib: u64) -> Self {
+        Self {
+            limit_bps: AtomicU64::new(limit_kib.saturating_mul(1024)),
+            next_at: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn set_limit_kib(&self, limit_kib: u64) {
+        self.limit_bps
+            .store(limit_kib.saturating_mul(1024), Ordering::Relaxed);
+    }
+
+    async fn consume(&self, token: &CancellationToken, bytes: u64) -> Result<()> {
+        let bps = self.limit_bps.load(Ordering::Relaxed);
+        if bps == 0 || bytes == 0 {
+            return Ok(());
+        }
+        let wait = {
+            let mut next = lock(&self.next_at);
+            let now = Instant::now();
+            let start = if *next > now { *next } else { now };
+            let cost = Duration::from_secs_f64(bytes as f64 / bps as f64);
+            *next = start + cost;
+            start.saturating_duration_since(now)
+        };
+        if !wait.is_zero() {
+            tokio::select! {
+                _ = token.cancelled() => bail!("已取消"),
+                _ = tokio::time::sleep(wait) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
+fn plan_segments(total: u64, connections: u64) -> Vec<SegmentRecord> {
+    let count = connections
+        .clamp(1, 16)
+        .min((total / MIN_SEGMENT_SIZE).max(1)) as usize;
+    let chunk = total / count as u64;
+    let extra = total % count as u64;
+    let mut segments = Vec::with_capacity(count);
+    let mut start = 0u64;
+    for index in 0..count {
+        let len = chunk + u64::from((index as u64) < extra);
+        let end = start + len;
+        segments.push(SegmentRecord {
+            start,
+            end,
+            downloaded: 0,
+        });
+        start = end;
+    }
+    segments
+}
+
+fn segments_valid(segments: &[SegmentRecord], total: u64) -> bool {
+    if segments.is_empty() {
+        return false;
+    }
+    let mut cursor = 0u64;
+    for segment in segments {
+        if segment.start != cursor || segment.end <= segment.start || segment.end > total {
+            return false;
+        }
+        if segment.downloaded > segment.end - segment.start {
+            return false;
+        }
+        cursor = segment.end;
+    }
+    cursor == total
+}
+
+fn collect_segments(plan: &[SegmentRecord], progress: &[AtomicU64]) -> Vec<SegmentRecord> {
+    plan.iter()
+        .enumerate()
+        .map(|(index, seg)| SegmentRecord {
+            start: seg.start,
+            end: seg.end,
+            downloaded: progress[index].load(Ordering::Relaxed).min(seg.end - seg.start),
+        })
+        .collect()
+}
+
+fn save_segment_progress(
+    manager: &HttpManager,
+    task: &HttpTask,
+    seq: u64,
+    plan: &[SegmentRecord],
+    progress: &[AtomicU64],
+) {
+    if task.run_seq.load(Ordering::SeqCst) != seq {
+        return;
+    }
+    let segments = collect_segments(plan, progress);
+    let done: u64 = segments.iter().map(|s| s.downloaded).sum();
+    {
+        let mut rec = lock(&task.record);
+        rec.total_bytes = task.total.load(Ordering::Relaxed);
+        rec.downloaded_bytes = done;
+        rec.segments = segments;
+    }
+    task.downloaded.store(done, Ordering::Relaxed);
+    manager.persist();
+}
+
+enum WorkerResult {
+    Done,
+    Fallback,
+    Cancelled,
+    Failed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn segment_worker(
+    manager: Arc<HttpManager>,
+    task: Arc<HttpTask>,
+    token: CancellationToken,
+    url: String,
+    file_path: PathBuf,
+    index: usize,
+    start: u64,
+    end: u64,
+    initial_done: u64,
+    progress: Arc<Vec<AtomicU64>>,
+    throttle: Arc<SharedThrottle>,
+    task_name: String,
+    max_retries: u64,
+) -> WorkerResult {
+    let len = end.saturating_sub(start);
+    let mut done = initial_done.min(len);
+    if done >= len {
+        return WorkerResult::Done;
+    }
+    let mut file = match open_rw_with_retry(&file_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            return WorkerResult::Failed(format!(
+                "{}",
+                file_io_error("无法打开下载文件", &file_path, &err)
+            ));
+        }
+    };
+    if let Err(err) = file.seek(SeekFrom::Start(start + done)).await {
+        return WorkerResult::Failed(format!("定位下载文件写入位置失败：{err}"));
+    }
+    let read_timeout = read_timeout_for(&manager);
+    let mut failure_streak = 0u64;
+    let mut last_error = String::new();
+    loop {
+        if token.is_cancelled() {
+            return WorkerResult::Cancelled;
+        }
+        if done >= len {
+            break;
+        }
+        let from = start + done;
+        let to = end - 1;
+        let request = manager
+            .client()
+            .get(&url)
+            .header(RANGE, format!("bytes={from}-{to}"));
+        let response = tokio::select! {
+            _ = token.cancelled() => return WorkerResult::Cancelled,
+            res = tokio::time::timeout(RESPONSE_TIMEOUT, request.send()) => match res {
+                Err(_) => {
+                    last_error = "连接下载服务器超时".to_string();
+                    failure_streak += 1;
+                    if failure_streak > max_retries {
+                        return WorkerResult::Failed(format!("分段下载失败：{last_error}"));
+                    }
+                    let delay = Duration::from_secs(failure_streak.min(5));
+                    tokio::select! {
+                        _ = token.cancelled() => return WorkerResult::Cancelled,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+                Ok(Err(err)) => {
+                    last_error = format!("请求下载地址失败：{err}");
+                    failure_streak += 1;
+                    if failure_streak > max_retries {
+                        return WorkerResult::Failed(format!("分段下载失败：{last_error}"));
+                    }
+                    let delay = Duration::from_secs(failure_streak.min(5));
+                    tokio::select! {
+                        _ = token.cancelled() => return WorkerResult::Cancelled,
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    continue;
+                }
+                Ok(Ok(resp)) => resp,
+            },
+        };
+        let status = response.status();
+        if status == StatusCode::PARTIAL_CONTENT {
+            let Some((resp_start, _)) = response
+                .headers()
+                .get(CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok())
+                .and_then(parse_content_range)
+            else {
+                return WorkerResult::Failed(
+                    "服务器返回 206 但缺少有效的 Content-Range 响应头".to_string(),
+                );
+            };
+            if resp_start != from {
+                return WorkerResult::Failed(format!(
+                    "服务器返回的分段起始位置不一致（期望 {from}，实际 {resp_start}）"
+                ));
+            }
+            let mut stream = response.bytes_stream();
+            let mut stream_error: Option<String> = None;
+            loop {
+                let next = tokio::select! {
+                    _ = token.cancelled() => return WorkerResult::Cancelled,
+                    res = tokio::time::timeout(read_timeout, stream.next()) => res,
+                };
+                let data = match next {
+                    Err(_) => {
+                        stream_error = Some(format!(
+                            "读取下载数据超时（{} 秒没有收到新数据）",
+                            read_timeout.as_secs()
+                        ));
+                        break;
+                    }
+                    Ok(None) => break,
+                    Ok(Some(Err(err))) => {
+                        stream_error = Some(format!("下载连接中断：{err}"));
+                        break;
+                    }
+                    Ok(Some(Ok(bytes))) => bytes,
+                };
+                if token.is_cancelled() {
+                    return WorkerResult::Cancelled;
+                }
+                if data.is_empty() {
+                    continue;
+                }
+                manager
+                    .traffic
+                    .record_http_download(&task_name, data.len() as u64);
+                if let Err(err) = throttle.consume(&token, data.len() as u64).await {
+                    if token.is_cancelled() {
+                        return WorkerResult::Cancelled;
+                    }
+                    return WorkerResult::Failed(format!("{err:#}"));
+                }
+                let remaining = (len - done) as usize;
+                let take = data.len().min(remaining);
+                if let Err(err) = file.write_all(&data[..take]).await {
+                    return WorkerResult::Failed(format!(
+                        "写入下载文件失败（磁盘空间不足或文件被占用）：{err}"
+                    ));
+                }
+                done += take as u64;
+                progress[index].store(done, Ordering::Relaxed);
+                task.downloaded.fetch_add(take as u64, Ordering::Relaxed);
+                failure_streak = 0;
+                if take < data.len() || done >= len {
+                    break;
+                }
+            }
+            if done >= len {
+                break;
+            }
+            last_error = stream_error.unwrap_or_else(|| {
+                format!(
+                    "连接提前关闭（该分段已下载 {done} / {len} 字节）"
+                )
+            });
+            failure_streak += 1;
+            if failure_streak > max_retries {
+                return WorkerResult::Failed(format!("分段下载失败：{last_error}"));
+            }
+            let delay = Duration::from_secs(failure_streak.min(5));
+            tokio::select! {
+                _ = token.cancelled() => return WorkerResult::Cancelled,
+                _ = tokio::time::sleep(delay) => {}
+            }
+            if let Err(err) = file.seek(SeekFrom::Start(start + done)).await {
+                return WorkerResult::Failed(format!("定位下载文件写入位置失败：{err}"));
+            }
+            continue;
+        }
+        if status == StatusCode::OK {
+            // 服务器不支持 Range，通知协调器回退单连接。
+            return WorkerResult::Fallback;
+        }
+        if status == StatusCode::RANGE_NOT_SATISFIABLE {
+            if done >= len {
+                break;
+            }
+            return WorkerResult::Failed("下载服务器拒绝了分段续传请求（HTTP 416）".to_string());
+        }
+        if status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT && status != StatusCode::TOO_MANY_REQUESTS {
+            return WorkerResult::Failed(format!(
+                "下载服务器返回错误：HTTP {}{}",
+                status.as_u16(),
+                status
+                    .canonical_reason()
+                    .map(|reason| format!(" {reason}"))
+                    .unwrap_or_default()
+            ));
+        }
+        last_error = format!(
+            "下载服务器返回错误：HTTP {}{}",
+            status.as_u16(),
+            status
+                .canonical_reason()
+                .map(|reason| format!(" {reason}"))
+                .unwrap_or_default()
+        );
+        failure_streak += 1;
+        if failure_streak > max_retries {
+            return WorkerResult::Failed(format!("分段下载失败：{last_error}"));
+        }
+        let delay = Duration::from_secs(failure_streak.min(5));
+        tokio::select! {
+            _ = token.cancelled() => return WorkerResult::Cancelled,
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    if let Err(err) = file.flush().await {
+        return WorkerResult::Failed(format!("保存下载文件失败：{err}"));
+    }
+    WorkerResult::Done
+}
+
+/// 多连接分段下载。返回 `Ok(true)` 表示全部完成；`Ok(false)` 表示服务器
+/// 不支持 Range，需要回退到单连接；`Err` 表示失败或取消。
+async fn segmented_transfer_loop(
+    manager: &Arc<HttpManager>,
+    task: &Arc<HttpTask>,
+    token: &CancellationToken,
+    seq: u64,
+    url: &str,
+    file_path: &Path,
+    total: u64,
+) -> Result<bool> {
+    if let Some(parent) = file_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("无法创建保存目录 {}", parent.display()))?;
+    }
+    let connections = manager
+        .settings
+        .read()
+        .map(|s| s.http_connections.clamp(1, 16))
+        .unwrap_or(1);
+    let existing = lock(&task.record).segments.clone();
+    let (plan, fresh) = if segments_valid(&existing, total) {
+        (existing, false)
+    } else {
+        (plan_segments(total, connections), true)
+    };
+    {
+        let mut file = if fresh {
+            open_file_with_retry(file_path, false)
+                .await
+                .map_err(|err| anyhow!(file_io_error("无法创建下载文件", file_path, &err)))?
+        } else {
+            open_rw_with_retry(file_path)
+                .await
+                .map_err(|err| anyhow!(file_io_error("无法打开下载文件", file_path, &err)))?
+        };
+        file.set_len(total)
+            .await
+            .map_err(|err| anyhow!(file_io_error("预分配下载文件失败", file_path, &err)))?;
+        let _ = file.flush().await;
+    }
+    let progress: Arc<Vec<AtomicU64>> = Arc::new(
+        plan.iter()
+            .map(|seg| AtomicU64::new(seg.downloaded))
+            .collect(),
+    );
+    let initial_done: u64 = plan.iter().map(|s| s.downloaded).sum();
+    task.total.store(total, Ordering::Relaxed);
+    task.downloaded.store(initial_done, Ordering::Relaxed);
+    {
+        let mut rec = lock(&task.record);
+        rec.total_bytes = total;
+        rec.downloaded_bytes = initial_done;
+        rec.paused = false;
+        rec.completed = false;
+        rec.error = None;
+        rec.segments = plan.clone();
+    }
+    {
+        let mut phase = lock(&task.phase);
+        if task.run_seq.load(Ordering::SeqCst) == seq {
+            *phase = HttpPhase::Downloading;
+        }
+    }
+    manager.persist();
+
+    let limit_kib = effective_download_limit_kib(manager, task.as_ref());
+    let throttle = Arc::new(SharedThrottle::new(limit_kib));
+    let task_name = lock(&task.record).name.clone();
+    let max_retries = max_retries_for(manager);
+    let child = token.child_token();
+    let mut set = JoinSet::new();
+    for (index, segment) in plan.iter().enumerate() {
+        let len = segment.end - segment.start;
+        if segment.downloaded >= len {
+            continue;
+        }
+        let worker_manager = manager.clone();
+        let worker_task = task.clone();
+        let worker_token = child.clone();
+        let worker_url = url.to_string();
+        let worker_path = file_path.to_path_buf();
+        let worker_progress = progress.clone();
+        let worker_throttle = throttle.clone();
+        let worker_name = task_name.clone();
+        let start = segment.start;
+        let end = segment.end;
+        let done = segment.downloaded;
+        set.spawn(async move {
+            segment_worker(
+                worker_manager,
+                worker_task,
+                worker_token,
+                worker_url,
+                worker_path,
+                index,
+                start,
+                end,
+                done,
+                worker_progress,
+                worker_throttle,
+                worker_name,
+                max_retries,
+            )
+            .await
+        });
+    }
+    if set.is_empty() {
+        return Ok(true);
+    }
+
+    let mut ticker = tokio::time::interval(Duration::from_millis(400));
+    let mut last_bytes = initial_done;
+    let mut last_time = Instant::now();
+    let mut fallback = false;
+    loop {
+        tokio::select! {
+            _ = token.cancelled() => {
+                child.cancel();
+                set.abort_all();
+                save_segment_progress(manager, task, seq, &plan, &progress);
+                task.speed_bps.store(0, Ordering::Relaxed);
+                bail!("已取消");
+            }
+            joined = set.join_next() => {
+                match joined {
+                    None => break,
+                    Some(Ok(WorkerResult::Done)) => {}
+                    Some(Ok(WorkerResult::Fallback)) => {
+                        child.cancel();
+                        set.abort_all();
+                        fallback = true;
+                        save_segment_progress(manager, task, seq, &plan, &progress);
+                        break;
+                    }
+                    Some(Ok(WorkerResult::Cancelled)) => {
+                        if token.is_cancelled() {
+                            set.abort_all();
+                            save_segment_progress(manager, task, seq, &plan, &progress);
+                            task.speed_bps.store(0, Ordering::Relaxed);
+                            bail!("已取消");
+                        }
+                    }
+                    Some(Ok(WorkerResult::Failed(message))) => {
+                        child.cancel();
+                        set.abort_all();
+                        save_segment_progress(manager, task, seq, &plan, &progress);
+                        task.speed_bps.store(0, Ordering::Relaxed);
+                        if token.is_cancelled() {
+                            bail!("已取消");
+                        }
+                        bail!("{message}");
+                    }
+                    Some(Err(join_error)) => {
+                        child.cancel();
+                        set.abort_all();
+                        save_segment_progress(manager, task, seq, &plan, &progress);
+                        task.speed_bps.store(0, Ordering::Relaxed);
+                        bail!("分段下载线程异常：{join_error}");
+                    }
+                }
+            }
+            _ = ticker.tick() => {
+                if token.is_cancelled() {
+                    continue;
+                }
+                if task.run_seq.load(Ordering::SeqCst) != seq {
+                    child.cancel();
+                    set.abort_all();
+                    bail!("已取消");
+                }
+                let done_now: u64 = progress
+                    .iter()
+                    .map(|p| p.load(Ordering::Relaxed))
+                    .sum();
+                let now = Instant::now();
+                let secs = now.duration_since(last_time).as_secs_f64().max(0.001);
+                let bps = (done_now.saturating_sub(last_bytes) as f64 / secs) as u64;
+                task.speed_bps.store(bps, Ordering::Relaxed);
+                last_bytes = done_now;
+                last_time = now;
+                throttle.set_limit_kib(effective_download_limit_kib(manager, task.as_ref()));
+                save_segment_progress(manager, task, seq, &plan, &progress);
+            }
+        }
+    }
+    task.speed_bps.store(0, Ordering::Relaxed);
+    if fallback {
+        return Ok(false);
+    }
+    let done_total: u64 = progress
+        .iter()
+        .map(|p| p.load(Ordering::Relaxed))
+        .sum();
+    task.downloaded.store(done_total, Ordering::Relaxed);
+    if done_total < total {
+        save_segment_progress(manager, task, seq, &plan, &progress);
+        bail!(
+            "下载未完成：分段连接提前关闭（已下载 {} / {} 字节）",
+            done_total,
+            total
+        );
+    }
+    Ok(true)
+}
+
 async fn transfer_loop(
     manager: &Arc<HttpManager>,
     task: &Arc<HttpTask>,
@@ -1500,6 +2346,30 @@ async fn transfer_loop(
             .await
             .with_context(|| format!("无法创建保存目录 {}", parent.display()))?;
     }
+    let task_name = lock(&task.record).name.clone();
+    let connections = manager
+        .settings
+        .read()
+        .map(|s| s.http_connections.clamp(1, 16))
+        .unwrap_or(1);
+    let existing_segments = lock(&task.record).segments.clone();
+    let has_segments = segments_valid(&existing_segments, total);
+    // 已有分段断点：文件可能已按总大小预分配，必须先按分段进度续传，不能按磁盘大小判断完成。
+    if total >= MIN_SEGMENTED_BYTES && has_segments {
+        if segmented_transfer_loop(manager, task, token, seq, &url, &file_path, total).await? {
+            return Ok(());
+        }
+        // 服务器忽略 Range：回退单连接，清空分段状态从头下载。
+        truncate_file(&file_path).await?;
+        task.downloaded.store(0, Ordering::Relaxed);
+        {
+            let mut rec = lock(&task.record);
+            rec.segments.clear();
+            rec.downloaded_bytes = 0;
+        }
+        manager.persist();
+        total = 0;
+    }
     // 以磁盘上的实际大小为准，避免上次异常退出时记录落后。
     let disk_len = tokio::fs::metadata(&file_path)
         .await
@@ -1511,11 +2381,28 @@ async fn transfer_loop(
         task.total.store(total, Ordering::Relaxed);
         return Ok(());
     }
+    // HTTP 多连接分段下载：服务器支持 Range 时并行下载多个分段；
+    // 若服务器忽略 Range 返回 200，则自动回退到单连接从头下载。
+    if connections > 1 && total >= MIN_SEGMENTED_BYTES && resume_from == 0 {
+        if segmented_transfer_loop(manager, task, token, seq, &url, &file_path, total).await? {
+            return Ok(());
+        }
+        // 回退到单连接：清空分段状态从头开始。
+        truncate_file(&file_path).await?;
+        resume_from = 0;
+        task.downloaded.store(0, Ordering::Relaxed);
+        {
+            let mut rec = lock(&task.record);
+            rec.segments.clear();
+            rec.downloaded_bytes = 0;
+        }
+        manager.persist();
+    }
 
     let mut attempt = 0u32;
     let (response, status, append, rest_total) = loop {
         attempt += 1;
-        let mut request = manager.client.get(&url);
+        let mut request = manager.client().get(&url);
         if resume_from > 0 {
             request = request.header(RANGE, format!("bytes={resume_from}-"));
         }
@@ -1649,13 +2536,17 @@ async fn transfer_loop(
     let mut speed_bytes = downloaded;
     let mut last_persist = Instant::now();
 
+    let read_timeout = read_timeout_for(manager);
     loop {
         let next = tokio::select! {
             _ = token.cancelled() => bail!("已取消"),
-            res = tokio::time::timeout(READ_TIMEOUT, stream.next()) => res,
+            res = tokio::time::timeout(read_timeout, stream.next()) => res,
         };
         let data = match next {
-            Err(_) => bail!("读取下载数据超时（90 秒没有收到新数据）"),
+            Err(_) => bail!(
+                "读取下载数据超时（{} 秒没有收到新数据）",
+                read_timeout.as_secs()
+            ),
             Ok(None) => break,
             Ok(Some(Err(err))) => bail!("下载连接中断：{err}"),
             Ok(Some(Ok(bytes))) => bytes,
@@ -1667,7 +2558,9 @@ async fn transfer_loop(
             continue;
         }
         // 按实际从网络收到的字节计流量：即使随后写入失败或重试，这段流量也真实发生了。
-        manager.traffic.record_download(data.len() as u64);
+        manager
+            .traffic
+            .record_http_download(&task_name, data.len() as u64);
         file.write_all(&data)
             .await
             .context("写入下载文件失败（磁盘空间不足或文件被占用）")?;
@@ -1694,11 +2587,7 @@ async fn transfer_loop(
             last_persist = now;
         }
 
-        let limit_kib = manager
-            .settings
-            .read()
-            .map(|settings| settings.download_limit_kib)
-            .unwrap_or(0);
+        let limit_kib = effective_download_limit_kib(manager, task);
         if limit_kib > 0 {
             if window_start.elapsed() >= Duration::from_secs(1) {
                 window_start = Instant::now();
@@ -1788,7 +2677,7 @@ async fn probe_url(manager: &HttpManager, url: &str) -> Result<ProbeInfo> {
     // 先尝试 HEAD，部分服务器不允许 HEAD 时再用带 Range 的 GET 探测。
     let head_result = tokio::time::timeout(
         PROBE_TIMEOUT,
-        manager.client.head(url).send(),
+        manager.client().head(url).send(),
     )
     .await;
     let last_err = match head_result {
@@ -1838,7 +2727,7 @@ async fn probe_url(manager: &HttpManager, url: &str) -> Result<ProbeInfo> {
     let range_result = tokio::time::timeout(
         PROBE_TIMEOUT,
         manager
-            .client
+            .client()
             .get(url)
             .header(RANGE, "bytes=0-0")
             .send(),
@@ -1959,6 +2848,8 @@ pub(crate) async fn add_http_task(
         sha256: None,
         etag: probe.etag,
         last_modified: probe.last_modified,
+        speed_limit_kib: 0,
+        segments: Vec::new(),
     };
     let task = Arc::new(HttpTask::from_record(record));
     lock(&manager.tasks).push(task.clone());

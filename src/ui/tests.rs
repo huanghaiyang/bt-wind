@@ -896,10 +896,10 @@ fn traffic_page_shows_recorded_http_traffic_and_switches_ranges() {
     assert_eq!(h.app.traffic_snapshot.months.len(), 1);
     assert_eq!(h.app.traffic_range, super::traffic::TrafficRange::Day);
 
-    // 月视图切换按钮位于流量明细面板右上角。
-    h.click(1184.0, 244.0);
+    // 月视图切换按钮位于流量明细面板右上角（趋势洞察卡片下方的明细面板）。
+    h.click(1184.0, 430.0);
     assert_eq!(h.app.traffic_range, super::traffic::TrafficRange::Month);
-    h.click(1099.0, 244.0);
+    h.click(1099.0, 430.0);
     assert_eq!(h.app.traffic_range, super::traffic::TrafficRange::Day);
 }
 
@@ -940,4 +940,221 @@ fn closing_window_requires_confirmation() {
     // 确认后窗口管理器再次投递关闭事件时不再拦截。
     let commands = h.request_close();
     assert!(!commands.contains(&ViewportCommand::CancelClose));
+}
+
+#[test]
+fn details_header_rename_and_single_task_speed_limit() {
+    let mut h = Harness::new("rename-speed");
+    let payload: Vec<u8> = (0..48_000usize).map(|i| (i % 211) as u8).collect();
+    let server = FileServer::start(payload.clone(), "rename-me.bin");
+    h.click(600.0, 129.0);
+    h.type_text(&server.url);
+    h.press_key(Key::Enter);
+    h.wait_for(Duration::from_secs(15), "HTTP 直链应下载完成", |app| {
+        app.tasks.len() == 1 && app.tasks[0].status.is_completed()
+    });
+    let hash = h.app.tasks[0].info_hash.clone();
+    h.app.selected_hash = Some(hash.clone());
+    h.idle_frames(2);
+
+    // 详情面板头部右侧“重命名”按钮。
+    h.click(1144.0, 29.0);
+    assert!(h.app.rename_dialog.is_some(), "点击重命名应弹出重命名弹窗");
+    h.app
+        .rename_dialog
+        .as_mut()
+        .unwrap()
+        .input = "我的安装包".to_string();
+    h.press_key(Key::Enter);
+    assert!(h.app.rename_dialog.is_none(), "回车确认后弹窗应关闭");
+    h.wait_for(Duration::from_secs(5), "任务列表应显示新名称", |app| {
+        app.tasks
+            .iter()
+            .any(|t| t.info_hash == hash && t.name == "我的安装包")
+    });
+    assert_eq!(
+        fs::read(h.app.engine.download_dir().join("rename-me.bin")).unwrap(),
+        payload,
+        "重命名不应改动下载内容"
+    );
+
+    // 详情面板头部右侧“限速”按钮：完成的任务不可设置，先开始第二个任务。
+    let payload2: Vec<u8> = (0..40_000usize).map(|i| (i % 173) as u8).collect();
+    let server2 = FileServer::start(payload2, "limit-me.bin");
+    let mut settings = h.app.engine.settings();
+    settings.download_limit_kib = 1;
+    h.app.engine.apply_settings(settings).unwrap();
+    h.click(600.0, 129.0);
+    h.type_text(&server2.url);
+    h.press_key(Key::Enter);
+    h.wait_for(Duration::from_secs(10), "第二个任务应进入下载中", |app| {
+        app.tasks.len() == 2
+            && app
+                .tasks
+                .iter()
+                .any(|t| t.name == "limit-me.bin" && t.status.is_active())
+    });
+    let active_hash = h
+        .app
+        .tasks
+        .iter()
+        .find(|t| t.name == "limit-me.bin")
+        .unwrap()
+        .info_hash
+        .clone();
+    h.app.selected_hash = Some(active_hash.clone());
+    h.idle_frames(2);
+    h.click(1206.0, 29.0);
+    assert!(h.app.speed_dialog.is_some(), "点击限速应弹出单任务限速弹窗");
+    h.app.speed_dialog.as_mut().unwrap().input = "256".to_string();
+    h.press_key(Key::Enter);
+    assert!(h.app.speed_dialog.is_none());
+    h.wait_for(Duration::from_secs(5), "单任务限速应写入任务视图", |app| {
+        app.tasks
+            .iter()
+            .any(|t| t.info_hash == active_hash && t.speed_limit_kib == 256)
+    });
+    h.app.engine.pause_all();
+}
+
+
+#[test]
+fn batch_mode_selects_toggles_and_clears_tasks() {
+    let mut h = Harness::new("batch");
+    let payload: Vec<u8> = (0..16_000usize).map(|i| (i % 197) as u8).collect();
+    let server_a = FileServer::start(payload.clone(), "batch-a.bin");
+    let server_b = FileServer::start(payload, "batch-b.bin");
+    for url in [&server_a.url, &server_b.url] {
+        h.click(600.0, 129.0);
+        h.type_text(url);
+        h.press_key(Key::Enter);
+        h.idle_frames(3);
+    }
+    h.wait_for(Duration::from_secs(20), "两个 HTTP 任务应完成", |app| {
+        app.tasks.len() == 2 && app.tasks.iter().all(|t| t.status.is_completed())
+    });
+
+    // 任务列表标题右侧“批量管理”按钮（统计卡高 86，标题行中心 y≈321）。
+    h.click(1040.0, 321.0);
+    assert!(h.app.multi_select_mode, "点击应进入批量管理模式");
+    // 点击第一张任务卡片勾选（批量操作栏下方第一张卡片中心 y≈450）。
+    h.click(600.0, 450.0);
+    assert_eq!(h.app.multi_selected.len(), 1, "点击卡片应勾选该任务");
+    // 批量栏“全选”（批量操作栏中心 y≈361）。
+    h.click(959.0, 361.0);
+    assert_eq!(h.app.multi_selected.len(), 2, "全选应勾选全部任务");
+    // 再次点击卡片可取消单个勾选。
+    h.click(600.0, 450.0);
+    assert_eq!(h.app.multi_selected.len(), 1, "再次点击卡片应取消勾选");
+    // 批量栏“取消”退出批量模式并清空选择。
+    h.click(1215.0, 361.0);
+    assert!(!h.app.multi_select_mode);
+    assert!(h.app.multi_selected.is_empty());
+}
+
+#[test]
+fn settings_advanced_fields_validate_and_preserve_task_order() {
+    let mut h = Harness::new("settings-advanced");
+    h.click(114.0, 463.0);
+    assert_eq!(h.app.page, Page::Settings);
+    h.app
+        .engine
+        .set_task_order(vec!["existing-task-order".to_string()]);
+    {
+        let form = &mut h.app.settings_form;
+        form.http_connections = "8".to_string();
+        form.max_concurrent = "2".to_string();
+        form.timeout_secs = "45".to_string();
+        form.max_retries = "5".to_string();
+        form.seed_ratio_limit = "2.5".to_string();
+        form.seed_time_limit_minutes = "120".to_string();
+        form.proxy_mode = bt_wind::ProxyMode::Manual;
+        form.proxy_url = "http://127.0.0.1:7890".to_string();
+        form.custom_user_agent = "CustomUA/1.0".to_string();
+        form.custom_referer = "https://example.com/".to_string();
+        form.custom_cookie = "k=v".to_string();
+        form.schedule_enabled = true;
+        form.schedule_start = "23:00".to_string();
+        form.schedule_end = "07:00".to_string();
+        form.schedule_download_limit_kib = "1024".to_string();
+        form.theme = bt_wind::ThemeMode::Dark;
+        form.notify_on_complete = true;
+    }
+    h.idle();
+    h.click(1112.0, 49.0);
+    let saved = h.app.engine.settings();
+    assert_eq!(saved.http_connections, 8);
+    assert_eq!(saved.max_concurrent_downloads, 2);
+    assert_eq!(saved.timeout_secs, 45);
+    assert_eq!(saved.max_retries, 5);
+    assert_eq!(saved.seed_ratio_limit, 2.5);
+    assert_eq!(saved.seed_time_limit_minutes, 120);
+    assert_eq!(saved.proxy_mode, bt_wind::ProxyMode::Manual);
+    assert_eq!(saved.proxy_url, "http://127.0.0.1:7890");
+    assert_eq!(saved.custom_user_agent, "CustomUA/1.0");
+    assert_eq!(saved.custom_referer, "https://example.com/");
+    assert_eq!(saved.custom_cookie, "k=v");
+    assert!(saved.schedule_enabled);
+    assert_eq!(saved.schedule_start, "23:00");
+    assert_eq!(saved.schedule_end, "07:00");
+    assert_eq!(saved.schedule_download_limit_kib, 1024);
+    assert_eq!(saved.theme, bt_wind::ThemeMode::Dark);
+    assert!(saved.notify_on_complete);
+    assert_eq!(
+        saved.task_order,
+        vec!["existing-task-order".to_string()],
+        "保存设置不应覆盖用户拖拽的任务顺序"
+    );
+    assert_eq!(h.app.task_order, vec!["existing-task-order".to_string()]);
+    h.idle_frames(2);
+    assert!(h.app.dark_mode, "保存深色主题后应即时切换");
+
+    // 非法输入：手动代理缺地址、计划时间格式错误、并发超范围。
+    h.app.settings_form.proxy_url = "  ".to_string();
+    h.idle();
+    h.click(1112.0, 49.0);
+    let toast = h.app.toast.as_ref().map(|t| t.message.clone()).unwrap_or_default();
+    assert!(toast.contains("代理地址"), "缺少代理地址应提示：{toast}");
+    assert_eq!(h.app.engine.settings().proxy_url, "http://127.0.0.1:7890");
+
+    h.app.settings_form.proxy_url = "socks5://127.0.0.1:1080".to_string();
+    h.app.settings_form.schedule_end = "25:99".to_string();
+    h.idle();
+    h.click(1112.0, 49.0);
+    let toast = h.app.toast.as_ref().map(|t| t.message.clone()).unwrap_or_default();
+    assert!(toast.contains("HH:MM"), "非法计划时间应提示：{toast}");
+
+    h.app.settings_form.schedule_end = "07:00".to_string();
+    h.app.settings_form.http_connections = "99".to_string();
+    h.idle();
+    h.click(1112.0, 49.0);
+    let toast = h.app.toast.as_ref().map(|t| t.message.clone()).unwrap_or_default();
+    assert!(toast.contains("HTTP 连接数"), "超范围连接数应提示：{toast}");
+}
+
+#[test]
+fn traffic_page_clear_requires_second_click_and_clears_snapshot() {
+    let mut h = Harness::new("traffic-clear");
+    let payload: Vec<u8> = (0..20_000usize).map(|i| (i % 181) as u8).collect();
+    let server = FileServer::start(payload.clone(), "clear-me.bin");
+    h.click(600.0, 129.0);
+    h.type_text(&server.url);
+    h.press_key(Key::Enter);
+    h.wait_for(Duration::from_secs(15), "HTTP 直链应下载完成", |app| {
+        app.tasks.len() == 1 && app.tasks[0].status.is_completed()
+    });
+    h.click(114.0, 411.0);
+    assert_eq!(h.app.page, Page::Traffic);
+    assert_eq!(h.app.traffic_snapshot.total.downloaded_bytes, payload.len() as u64);
+
+    // 右上角“清空统计”按钮需要点击两次确认。
+    h.click(1200.0, 50.0);
+    assert!(h.app.traffic_clear_armed, "首次点击应进入二次确认");
+    assert_eq!(h.app.traffic_snapshot.days.len(), 1, "首次点击不应清空数据");
+    h.click(1200.0, 50.0);
+    assert!(!h.app.traffic_clear_armed);
+    assert!(h.app.traffic_snapshot.days.is_empty(), "二次确认后应清空统计");
+    assert_eq!(h.app.traffic_snapshot.total.downloaded_bytes, 0);
+    let reloaded = bt_wind::traffic::TrafficStore::load(&h.app.engine.data_dir().to_path_buf()).snapshot();
+    assert!(reloaded.days.is_empty(), "清空结果应立即写入磁盘");
 }

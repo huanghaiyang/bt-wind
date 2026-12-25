@@ -5,7 +5,7 @@ use eframe::egui::{
 use std::{fs, path::PathBuf};
 
 use bt_wind::{
-    APP_VERSION, Settings as EngineSettings,
+    APP_VERSION, AfterComplete, CloseAction, ProxyMode, Settings as EngineSettings, ThemeMode,
     settings::default_download_dir,
 };
 
@@ -23,6 +23,28 @@ pub struct SettingsForm {
     pub listen_port: String,
     pub dht_enabled: bool,
     pub stop_seeding: bool,
+    pub http_connections: String,
+    pub max_concurrent: String,
+    pub close_action: CloseAction,
+    pub tray_enabled: bool,
+    pub proxy_mode: ProxyMode,
+    pub proxy_url: String,
+    pub custom_user_agent: String,
+    pub custom_referer: String,
+    pub custom_cookie: String,
+    pub timeout_secs: String,
+    pub max_retries: String,
+    pub seed_ratio_limit: String,
+    pub seed_time_limit_minutes: String,
+    pub after_complete: AfterComplete,
+    pub schedule_enabled: bool,
+    pub schedule_start: String,
+    pub schedule_end: String,
+    pub schedule_download_limit_kib: String,
+    pub schedule_upload_limit_kib: String,
+    pub theme: ThemeMode,
+    pub notify_on_complete: bool,
+    pub task_order: Vec<String>,
 }
 
 impl SettingsForm {
@@ -34,6 +56,28 @@ impl SettingsForm {
             listen_port: settings.listen_port.to_string(),
             dht_enabled: settings.dht_enabled,
             stop_seeding: settings.stop_seeding,
+            http_connections: settings.http_connections.to_string(),
+            max_concurrent: settings.max_concurrent_downloads.to_string(),
+            close_action: settings.close_action,
+            tray_enabled: settings.tray_enabled,
+            proxy_mode: settings.proxy_mode,
+            proxy_url: settings.proxy_url.clone(),
+            custom_user_agent: settings.custom_user_agent.clone(),
+            custom_referer: settings.custom_referer.clone(),
+            custom_cookie: settings.custom_cookie.clone(),
+            timeout_secs: settings.timeout_secs.to_string(),
+            max_retries: settings.max_retries.to_string(),
+            seed_ratio_limit: format!("{}", settings.seed_ratio_limit),
+            seed_time_limit_minutes: settings.seed_time_limit_minutes.to_string(),
+            after_complete: settings.after_complete,
+            schedule_enabled: settings.schedule_enabled,
+            schedule_start: settings.schedule_start.clone(),
+            schedule_end: settings.schedule_end.clone(),
+            schedule_download_limit_kib: settings.schedule_download_limit_kib.to_string(),
+            schedule_upload_limit_kib: settings.schedule_upload_limit_kib.to_string(),
+            theme: settings.theme,
+            notify_on_complete: settings.notify_on_complete,
+            task_order: settings.task_order.clone(),
         }
     }
 
@@ -45,6 +89,20 @@ impl SettingsForm {
         let download_limit_kib = parse_limit("下载限速", &self.download_limit_kib)?;
         let upload_limit_kib = parse_limit("上传限速", &self.upload_limit_kib)?;
         let listen_port = parse_port(&self.listen_port)?;
+        let http_connections = parse_range("HTTP 连接数", &self.http_connections, 1, 16)?;
+        let max_concurrent = parse_range("最大同时下载数", &self.max_concurrent, 0, 64)?;
+        let timeout_secs = parse_range("网络超时", &self.timeout_secs, 10, 600)?;
+        let max_retries = parse_range("自动重试次数", &self.max_retries, 0, 10)?;
+        let seed_ratio_limit = parse_ratio(&self.seed_ratio_limit)?;
+        let seed_time_limit_minutes = parse_range("做种时长", &self.seed_time_limit_minutes, 0, 60 * 24 * 365)?;
+        let schedule_download_limit_kib = parse_limit("计划下载限速", &self.schedule_download_limit_kib)?;
+        let schedule_upload_limit_kib = parse_limit("计划上传限速", &self.schedule_upload_limit_kib)?;
+        if !valid_clock_text(&self.schedule_start) || !valid_clock_text(&self.schedule_end) {
+            return Err("计划时间格式应为 HH:MM，例如 00:00 或 08:30".to_string());
+        }
+        if self.proxy_mode == ProxyMode::Manual && self.proxy_url.trim().is_empty() {
+            return Err("已选择手动代理，请填写 HTTP 或 SOCKS5 代理地址".to_string());
+        }
         Ok(EngineSettings {
             download_dir: PathBuf::from(dir),
             download_limit_kib,
@@ -52,7 +110,68 @@ impl SettingsForm {
             listen_port,
             dht_enabled: self.dht_enabled,
             stop_seeding: self.stop_seeding,
+            http_connections,
+            max_concurrent_downloads: max_concurrent,
+            close_action: self.close_action,
+            tray_enabled: self.tray_enabled,
+            proxy_mode: self.proxy_mode,
+            proxy_url: self.proxy_url.trim().to_string(),
+            custom_user_agent: self.custom_user_agent.trim().to_string(),
+            custom_referer: self.custom_referer.trim().to_string(),
+            custom_cookie: self.custom_cookie.trim().to_string(),
+            timeout_secs,
+            max_retries,
+            seed_ratio_limit,
+            seed_time_limit_minutes,
+            after_complete: self.after_complete,
+            schedule_enabled: self.schedule_enabled,
+            schedule_start: self.schedule_start.trim().to_string(),
+            schedule_end: self.schedule_end.trim().to_string(),
+            schedule_download_limit_kib,
+            schedule_upload_limit_kib,
+            theme: self.theme,
+            task_order: self.task_order.clone(),
+            notify_on_complete: self.notify_on_complete,
         })
+    }
+}
+
+fn parse_range(label: &str, text: &str, min: u64, max: u64) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let value: u64 = if trimmed.is_empty() && min == 0 {
+        0
+    } else {
+        trimmed
+            .parse()
+            .map_err(|_| format!("{label}需填写 {min}–{max} 之间的整数"))?
+    };
+    if value < min || value > max {
+        return Err(format!("{label}需填写 {min}–{max} 之间的整数"));
+    }
+    Ok(value)
+}
+
+fn parse_ratio(text: &str) -> Result<f64, String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(0.0);
+    }
+    let value: f64 = trimmed
+        .parse()
+        .map_err(|_| "做种分享率需填写不小于 0 的数字（0 表示不限制）".to_string())?;
+    if !value.is_finite() || value < 0.0 || value > 1000.0 {
+        return Err("做种分享率需在 0–1000 之间（0 表示不限制）".to_string());
+    }
+    Ok(value)
+}
+
+fn valid_clock_text(text: &str) -> bool {
+    let Some((h, m)) = text.trim().split_once(':') else {
+        return false;
+    };
+    match (h.parse::<u32>(), m.parse::<u32>()) {
+        (Ok(h), Ok(m)) => h < 24 && m < 60,
+        _ => false,
     }
 }
 
@@ -88,7 +207,16 @@ impl BtWindApp {
         match self.settings_form.parse() {
             Ok(settings) => match self.engine.apply_settings(settings) {
                 Ok(outcome) => {
-                    self.settings_form = SettingsForm::from_settings(&self.engine.settings());
+                    let saved = self.engine.settings();
+                    self.settings_form = SettingsForm::from_settings(&saved);
+                    self.task_order = saved.task_order.clone();
+                    if let Some(tray) = &self.tray {
+                        tray.set_enabled(saved.tray_enabled);
+                    }
+                    if saved.theme.is_dark() != self.dark_mode {
+                        self.dark_mode = saved.theme.is_dark();
+                        self.pending_theme = Some(self.dark_mode);
+                    }
                     self.force_refresh = true;
                     if outcome.restart_required {
                         self.toast(
@@ -127,14 +255,14 @@ impl BtWindApp {
                     Align2::LEFT_CENTER,
                     "设置",
                     theme::bold_font(26.0),
-                    theme::TEXT,
+                    theme::TEXT(),
                 );
                 painter.text(
                     pos2(header_rect.left(), header_rect.top() + 44.0),
                     Align2::LEFT_CENTER,
                     "下载位置、全局限速与网络连接",
                     theme::font(13.0),
-                    theme::TEXT_SUB,
+                    theme::TEXT_SUB(),
                 );
                 let save_rect = Rect::from_min_size(
                     pos2(header_rect.right() - 124.0, header_rect.top() + 10.0),
@@ -172,11 +300,14 @@ impl BtWindApp {
                 |ui| {
                     ui.set_width(width);
                     ui.set_height(scroll_rect.height());
-                    egui::ScrollArea::vertical()
+                    let mut scroll = egui::ScrollArea::vertical()
                         .id_salt("settings_scroll")
                         .max_height(scroll_rect.height())
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
+                        .auto_shrink([false, false]);
+                    if self.preview_settings_scroll > 0.0 {
+                        scroll = scroll.vertical_scroll_offset(self.preview_settings_scroll);
+                    }
+                    scroll.show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             self.paint_settings_content(ui);
                         });
@@ -214,14 +345,14 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "下载与保存",
             theme::bold_font(15.0),
-            theme::TEXT,
+            theme::TEXT(),
         );
         painter.text(
             pos2(ix, card1.top() + 46.0),
             Align2::LEFT_CENTER,
             "新任务默认保存到下面的位置；全局限速保存后立即生效",
             theme::font(12.0),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
 
         painter.text(
@@ -229,7 +360,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "下载位置",
             theme::bold_font(12.5),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         let row1_y = card1.top() + 94.0;
         let field_w = iw - 176.0;
@@ -282,14 +413,14 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "下载限速",
             theme::bold_font(12.5),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         painter.text(
             pos2(dl_x + col_w, label_y),
             Align2::RIGHT_CENTER,
             "KB/s · 0 表示不限速",
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
         widgets::text_input_at(
             ui,
@@ -303,14 +434,14 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "上传限速",
             theme::bold_font(12.5),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         painter.text(
             pos2(ul_x + col_w, label_y),
             Align2::RIGHT_CENTER,
             "KB/s · 0 表示不限速",
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
         widgets::text_input_at(
             ui,
@@ -337,7 +468,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "下载完成后自动停止做种",
             theme::bold_font(13.5),
-            theme::TEXT,
+            theme::TEXT(),
         );
         painter.text(
             pos2(card1.right() - pad, toggle_top + 12.0),
@@ -349,7 +480,7 @@ impl BtWindApp {
                 iw - 330.0,
             ),
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
         }
 
@@ -382,32 +513,32 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "网络连接",
             theme::bold_font(15.0),
-            theme::TEXT,
+            theme::TEXT(),
         );
         painter.text(
             pos2(ix, card2.top() + 46.0),
             Align2::LEFT_CENTER,
             "监听端口与 DHT 网络的修改会写入配置，在下次启动时生效",
             theme::font(12.0),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         widgets::paint_badge(
             &painter,
             pos2(card2.right() - pad, card2.top() + 24.0),
             "重启后生效",
-            theme::AMBER_TEXT,
-            theme::AMBER_SOFT,
+            theme::AMBER_TEXT(),
+            theme::AMBER_SOFT(),
         );
 
         let mut cy = card2.top() + 62.0;
         if network_changed {
             let banner = Rect::from_min_size(pos2(ix, cy), vec2(iw, 32.0));
-            painter.rect_filled(banner, 9, theme::AMBER_SOFT);
+            painter.rect_filled(banner, 9, theme::AMBER_SOFT());
             icons::paint(
                 &painter,
                 Rect::from_center_size(pos2(banner.left() + 17.0, banner.center().y), vec2(15.0, 15.0)),
                 Icon::Alert,
-                theme::AMBER_TEXT,
+                theme::AMBER_TEXT(),
                 1.7,
             );
             painter.text(
@@ -415,7 +546,7 @@ impl BtWindApp {
                 Align2::LEFT_CENTER,
                 "已修改网络设置，重启 BT Wind 后生效",
                 theme::bold_font(12.5),
-                theme::AMBER_TEXT,
+                theme::AMBER_TEXT(),
             );
             cy += 44.0;
         }
@@ -425,7 +556,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "监听端口",
             theme::bold_font(12.5),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         let port_field = Rect::from_min_size(pos2(ix, cy + 20.0), vec2(160.0, 40.0));
         widgets::text_input_at(
@@ -449,7 +580,7 @@ impl BtWindApp {
                 (card2.right() - pad - port_field.right() - 14.0).max(60.0),
             ),
             theme::font(12.0),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
 
         let toggle_top = cy + 74.0;
@@ -468,7 +599,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "启用 DHT 网络",
             theme::bold_font(13.5),
-            theme::TEXT,
+            theme::TEXT(),
         );
         painter.text(
             pos2(card2.right() - pad, toggle_top + 12.0),
@@ -480,7 +611,7 @@ impl BtWindApp {
                 iw - 250.0,
             ),
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
         }
 
@@ -504,21 +635,21 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "数据与关于",
             theme::bold_font(15.0),
-            theme::TEXT,
+            theme::TEXT(),
         );
         painter.text(
             pos2(ix, card3.top() + 46.0),
             Align2::LEFT_CENTER,
             "所有配置与任务状态只保存在这台电脑上，不上传任何隐私数据",
             theme::font(12.0),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         painter.text(
             pos2(ix, card3.top() + 80.0),
             Align2::LEFT_CENTER,
             "数据目录",
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
         let open_data_btn = Rect::from_min_size(pos2(card3.right() - pad - 136.0, card3.top() + 68.0), vec2(136.0, 34.0));
         if widgets::button_at(
@@ -542,7 +673,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             widgets::elide(&painter, &data_path, theme::font(12.5), data_path_w),
             theme::font(12.5),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
         ui.interact(
             data_path_rect,
@@ -554,7 +685,7 @@ impl BtWindApp {
         painter.hline(
             ix..=(ix + iw),
             card3.top() + 126.0,
-            Stroke::new(1.0, theme::BORDER),
+            Stroke::new(1.0, theme::BORDER()),
         );
 
         let about_y = card3.top() + 148.0;
@@ -565,7 +696,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             &version_text,
             version_font.clone(),
-            theme::TEXT,
+            theme::TEXT(),
         );
         let version_w = widgets::measure_text(&painter, &version_text, version_font);
         painter.text(
@@ -578,24 +709,24 @@ impl BtWindApp {
                 iw - version_w - 160.0,
             ),
             theme::font(12.0),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
         painter.text(
             pos2(ix + iw, about_y),
             Align2::RIGHT_CENTER,
             "内核 librqbit 9.1.0",
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
 
         let badge_y = card3.top() + 174.0;
         let mut bx = ix;
         for (label, fg, bg) in [
-            ("无广告", Color32::from_rgb(11, 132, 102), theme::TEAL_SOFT),
-            ("无账号", theme::PRIMARY_TEXT, theme::PRIMARY_SOFT),
-            ("无捆绑", theme::PURPLE, theme::PURPLE_SOFT),
-            ("无会员", Color32::from_rgb(90, 104, 127), theme::SLATE_SOFT),
-            ("本地运行", Color32::from_rgb(11, 132, 102), theme::TEAL_SOFT),
+            ("无广告", theme::SUCCESS_TEXT(), theme::TEAL_SOFT()),
+            ("无账号", theme::PRIMARY_TEXT(), theme::PRIMARY_SOFT()),
+            ("无捆绑", theme::PURPLE(), theme::PURPLE_SOFT()),
+            ("无会员", Color32::from_rgb(90, 104, 127), theme::SLATE_SOFT()),
+            ("本地运行", theme::SUCCESS_TEXT(), theme::TEAL_SOFT()),
         ] {
             let font = theme::bold_font(11.0);
             let tw = widgets::measure_text(&painter, label, font.clone());
@@ -604,6 +735,253 @@ impl BtWindApp {
             painter.text(pill.center(), Align2::CENTER_CENTER, label, font, fg);
             bx += tw + 20.0 + 8.0;
         }
+        }
+
+        // ===================== 下载队列与连接 =====================
+        let (card4, _) = ui.allocate_exact_size(vec2(width, 252.0), Sense::hover());
+        paint_card(&painter, card4);
+        {
+            let mut card_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("settings_card4_ui")
+                    .max_rect(card4)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let ui = &mut card_ui;
+            let ix = card4.left() + pad;
+            let iw = card4.width() - pad * 2.0;
+            painter.text(pos2(ix, card4.top() + 24.0), Align2::LEFT_CENTER, "下载队列与连接", theme::bold_font(15.0), theme::TEXT());
+            painter.text(pos2(ix, card4.top() + 46.0), Align2::LEFT_CENTER, "控制同时下载的任务数量、HTTP 直链分段连接数与超时重试", theme::font(12.0), theme::TEXT_SUB());
+            let gap = 12.0;
+            let col_w = (iw - gap * 3.0) / 4.0;
+            for (idx, (label, hint)) in [
+                ("最大同时下载数（0 = 不限）", "3"),
+                ("HTTP 多连接数（1–16）", "4"),
+                ("读取超时（秒，10–600）", "90"),
+                ("失败重试次数（0–10）", "3"),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let x = ix + idx as f32 * (col_w + gap);
+                painter.text(pos2(x, card4.top() + 78.0), Align2::LEFT_CENTER, *label, theme::bold_font(12.0), theme::TEXT_SUB());
+                let field = Rect::from_min_size(pos2(x, card4.top() + 90.0), vec2(col_w, 38.0));
+                let id = ui.scope_id().with(("settings_queue_field", idx));
+                match idx {
+                    0 => { widgets::text_input_at(ui, field, &mut self.settings_form.max_concurrent, hint, id); }
+                    1 => { widgets::text_input_at(ui, field, &mut self.settings_form.http_connections, hint, id); }
+                    2 => { widgets::text_input_at(ui, field, &mut self.settings_form.timeout_secs, hint, id); }
+                    _ => { widgets::text_input_at(ui, field, &mut self.settings_form.max_retries, hint, id); }
+                }
+            }
+            let sched_top = card4.top() + 148.0;
+            widgets::toggle_at(ui, Rect::from_min_size(pos2(ix, sched_top), vec2(44.0, 24.0)), &mut self.settings_form.schedule_enabled);
+            painter.text(pos2(ix + 56.0, sched_top + 12.0), Align2::LEFT_CENTER, "启用定时限速", theme::bold_font(13.0), theme::TEXT());
+            painter.text(pos2(card4.right() - pad, sched_top + 12.0), Align2::RIGHT_CENTER, widgets::elide(&painter, "在设定时段内自动切换为计划限速，支持跨午夜（如 23:00–07:00）", theme::font(11.5), iw - 250.0), theme::font(11.5), theme::TEXT_MUTED());
+            let sched_fields: [(&str, &str, f32, &mut String); 4] = [
+                ("开始时间", "00:00", 84.0, &mut self.settings_form.schedule_start),
+                ("结束时间", "08:00", 84.0, &mut self.settings_form.schedule_end),
+                ("计划下载限速 KB/s", "0", 128.0, &mut self.settings_form.schedule_download_limit_kib),
+                ("计划上传限速 KB/s", "0", 128.0, &mut self.settings_form.schedule_upload_limit_kib),
+            ];
+            let mut sx = ix;
+            for (idx, (label, hint, fw, value)) in sched_fields.into_iter().enumerate() {
+                painter.text(pos2(sx, card4.top() + 180.0), Align2::LEFT_CENTER, label, theme::font(11.5), theme::TEXT_SUB());
+                let field = Rect::from_min_size(pos2(sx, card4.top() + 190.0), vec2(fw, 36.0));
+                widgets::text_input_at(ui, field, value, hint, ui.scope_id().with(("settings_sched_field", idx)));
+                sx += fw + 10.0;
+            }
+        }
+
+        ui.add_space(14.0);
+
+        // ===================== 代理与请求头 =====================
+        let (card5, _) = ui.allocate_exact_size(vec2(width, 226.0), Sense::hover());
+        paint_card(&painter, card5);
+        {
+            let mut card_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("settings_card5_ui")
+                    .max_rect(card5)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let ui = &mut card_ui;
+            let ix = card5.left() + pad;
+            let iw = card5.width() - pad * 2.0;
+            painter.text(pos2(ix, card5.top() + 24.0), Align2::LEFT_CENTER, "代理与请求头", theme::bold_font(15.0), theme::TEXT());
+            painter.text(pos2(ix, card5.top() + 46.0), Align2::LEFT_CENTER, "代理、User-Agent、Referer、Cookie 与超时重试仅作用于 HTTP/HTTPS 直链下载，保存后立即生效", theme::font(12.0), theme::TEXT_SUB());
+            painter.text(pos2(ix, card5.top() + 82.0), Align2::LEFT_CENTER, "代理模式", theme::bold_font(12.0), theme::TEXT_SUB());
+            let seg_rect = Rect::from_min_size(pos2(ix, card5.top() + 92.0), vec2(264.0, 36.0));
+            painter.rect_filled(seg_rect, 10, theme::SURFACE_ALT());
+            painter.rect_stroke(seg_rect, 10, Stroke::new(1.0, theme::BORDER()), StrokeKind::Inside);
+            for (idx, (mode, label)) in [
+                (ProxyMode::System, "跟随系统"),
+                (ProxyMode::Direct, "直连"),
+                (ProxyMode::Manual, "手动代理"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let r = Rect::from_min_size(pos2(seg_rect.left() + 3.0 + idx as f32 * 86.0, seg_rect.top() + 3.0), vec2(85.0, 30.0));
+                let active = self.settings_form.proxy_mode == mode;
+                let resp = ui.interact(r, ui.scope_id().with(("settings_proxy_mode", idx)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                if active {
+                    painter.rect_filled(r, 7, theme::PRIMARY_SOFT());
+                }
+                painter.text(r.center(), Align2::CENTER_CENTER, label, if active { theme::bold_font(12.0) } else { theme::font(12.0) }, if active { theme::PRIMARY_TEXT() } else { theme::TEXT_SUB() });
+                if resp.clicked() {
+                    self.settings_form.proxy_mode = mode;
+                }
+            }
+            let proxy_field = Rect::from_min_size(pos2(seg_rect.right() + 10.0, card5.top() + 90.0), vec2((ix + iw - seg_rect.right() - 10.0).max(160.0), 40.0));
+            widgets::text_input_at(
+                ui,
+                proxy_field,
+                &mut self.settings_form.proxy_url,
+                "http://127.0.0.1:7890 或 socks5://127.0.0.1:1080",
+                ui.scope_id().with("settings_proxy_url"),
+            );
+            let fgap = 12.0;
+            let fw = (iw - fgap * 2.0) / 3.0;
+            for (idx, label, hint) in [
+                (0usize, "User-Agent（留空使用默认）", "BT Wind/版本号"),
+                (1, "Referer（选填）", "https://example.com/"),
+                (2, "Cookie（选填）", "key=value; ..."),
+            ] {
+                let x = ix + idx as f32 * (fw + fgap);
+                painter.text(pos2(x, card5.top() + 150.0), Align2::LEFT_CENTER, label, theme::bold_font(12.0), theme::TEXT_SUB());
+                let field = Rect::from_min_size(pos2(x, card5.top() + 160.0), vec2(fw, 38.0));
+                let id = ui.scope_id().with(("settings_header_field", idx));
+                match idx {
+                    0 => { widgets::text_input_at(ui, field, &mut self.settings_form.custom_user_agent, hint, id); }
+                    1 => { widgets::text_input_at(ui, field, &mut self.settings_form.custom_referer, hint, id); }
+                    _ => { widgets::text_input_at(ui, field, &mut self.settings_form.custom_cookie, hint, id); }
+                }
+            }
+        }
+
+        ui.add_space(14.0);
+
+        // ===================== 做种、完成动作与界面 =====================
+        let (card6, _) = ui.allocate_exact_size(vec2(width, 310.0), Sense::hover());
+        paint_card(&painter, card6);
+        {
+            let mut card_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("settings_card6_ui")
+                    .max_rect(card6)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let ui = &mut card_ui;
+            let ix = card6.left() + pad;
+            let iw = card6.width() - pad * 2.0;
+            painter.text(pos2(ix, card6.top() + 24.0), Align2::LEFT_CENTER, "做种、完成动作与界面", theme::bold_font(15.0), theme::TEXT());
+            painter.text(pos2(ix, card6.top() + 46.0), Align2::LEFT_CENTER, "控制做种停止条件、全部任务完成后的动作、托盘与界面主题", theme::font(12.0), theme::TEXT_SUB());
+
+            painter.text(pos2(ix, card6.top() + 80.0), Align2::LEFT_CENTER, "做种分享率上限（0 = 不限制）", theme::bold_font(12.0), theme::TEXT_SUB());
+            widgets::text_input_at(ui, Rect::from_min_size(pos2(ix, card6.top() + 90.0), vec2(150.0, 38.0)), &mut self.settings_form.seed_ratio_limit, "0", ui.scope_id().with("settings_seed_ratio"));
+            painter.text(pos2(ix + 180.0, card6.top() + 80.0), Align2::LEFT_CENTER, "做种时长上限 · 分钟（0 = 不限制）", theme::bold_font(12.0), theme::TEXT_SUB());
+            widgets::text_input_at(ui, Rect::from_min_size(pos2(ix + 180.0, card6.top() + 90.0), vec2(150.0, 38.0)), &mut self.settings_form.seed_time_limit_minutes, "0", ui.scope_id().with("settings_seed_time"));
+            painter.text(pos2(card6.right() - pad, card6.top() + 110.0), Align2::RIGHT_CENTER, widgets::elide(&painter, "达到任一上限后自动停止做种并释放文件句柄", theme::font(11.5), iw - 360.0), theme::font(11.5), theme::TEXT_MUTED());
+
+            painter.text(pos2(ix, card6.top() + 152.0), Align2::LEFT_CENTER, "全部任务完成后", theme::bold_font(12.0), theme::TEXT_SUB());
+            let mut ax = ix + 112.0;
+            for (action, label) in [
+                (AfterComplete::None, "不操作"),
+                (AfterComplete::OpenFolder, "打开文件夹"),
+                (AfterComplete::OpenFile, "打开文件"),
+                (AfterComplete::Sleep, "休眠"),
+                (AfterComplete::Shutdown, "关机"),
+            ] {
+                let w = if label.len() > 4 { 92.0 } else { 62.0 };
+                let r = Rect::from_min_size(pos2(ax, card6.top() + 138.0), vec2(w, 30.0));
+                let active = self.settings_form.after_complete == action;
+                let resp = ui.interact(r, ui.scope_id().with(("settings_after_complete", label)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                painter.rect_filled(r, 8, if active { theme::PRIMARY_SOFT() } else { theme::SURFACE_ALT() });
+                painter.rect_stroke(r, 8, Stroke::new(1.0, if active { theme::PRIMARY() } else { theme::BORDER() }), StrokeKind::Inside);
+                painter.text(r.center(), Align2::CENTER_CENTER, label, if active { theme::bold_font(12.0) } else { theme::font(12.0) }, if active { theme::PRIMARY_TEXT() } else { theme::TEXT_SUB() });
+                if resp.clicked() {
+                    self.settings_form.after_complete = action;
+                }
+                ax += w + 6.0;
+            }
+            let half = iw / 2.0;
+            let toggles_row1: [(&str, bool, bool); 2] = [
+                ("深色主题", self.settings_form.theme.is_dark(), true),
+                ("关闭窗口时最小化到托盘", self.settings_form.close_action == CloseAction::MinimizeToTray, false),
+            ];
+            for (idx, (label, checked, is_theme)) in toggles_row1.into_iter().enumerate() {
+                let x = ix + idx as f32 * half;
+                let ty = card6.top() + 198.0;
+                let mut value = checked;
+                widgets::toggle_at(ui, Rect::from_min_size(pos2(x, ty), vec2(44.0, 24.0)), &mut value);
+                if value != checked {
+                    if is_theme {
+                        self.settings_form.theme = if value { ThemeMode::Dark } else { ThemeMode::Light };
+                    } else if idx == 1 {
+                        self.settings_form.close_action = if value { CloseAction::MinimizeToTray } else { CloseAction::Ask };
+                    }
+                }
+                painter.text(pos2(x + 56.0, ty + 12.0), Align2::LEFT_CENTER, label, theme::bold_font(13.0), theme::TEXT());
+            }
+            let toggles_row2: [(&str, &mut bool); 2] = [
+                ("显示系统托盘图标", &mut self.settings_form.tray_enabled),
+                ("下载完成时发送系统通知", &mut self.settings_form.notify_on_complete),
+            ];
+            for (idx, (label, value)) in toggles_row2.into_iter().enumerate() {
+                let x = ix + idx as f32 * half;
+                let ty = card6.top() + 236.0;
+                widgets::toggle_at(ui, Rect::from_min_size(pos2(x, ty), vec2(44.0, 24.0)), value);
+                painter.text(pos2(x + 56.0, ty + 12.0), Align2::LEFT_CENTER, label, theme::bold_font(13.0), theme::TEXT());
+            }
+            let close_hint = if self.settings_form.close_action == CloseAction::MinimizeToTray && !self.settings_form.tray_enabled {
+                "已选择最小化到托盘，但托盘图标被关闭；保存后关闭窗口仍会弹出退出确认"
+            } else if self.settings_form.close_action == CloseAction::MinimizeToTray {
+                "关闭窗口后程序驻留系统托盘继续下载，点击托盘图标可恢复窗口"
+            } else {
+                "关闭窗口时默认弹出退出确认；托盘图标开关重启后生效"
+            };
+            painter.text(pos2(ix, card6.top() + 284.0), Align2::LEFT_CENTER, widgets::elide(&painter, close_hint, theme::font(11.5), iw), theme::font(11.5), theme::TEXT_MUTED());
+        }
+
+        // ===================== 维护与诊断 =====================
+        let (card7, _) = ui.allocate_exact_size(vec2(width, 148.0), Sense::hover());
+        paint_card(&painter, card7);
+        {
+            let mut card_ui = ui.new_child(
+                UiBuilder::new()
+                    .id_salt("settings_card7_ui")
+                    .max_rect(card7)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            let ui = &mut card_ui;
+            let ix = card7.left() + pad;
+            let iw = card7.width() - pad * 2.0;
+            painter.text(pos2(ix, card7.top() + 24.0), Align2::LEFT_CENTER, "维护与诊断", theme::bold_font(15.0), theme::TEXT());
+            painter.text(pos2(ix, card7.top() + 46.0), Align2::LEFT_CENTER, "手动检查新版本，或导出不含链接、Cookie、代理地址等隐私内容的诊断日志", theme::font(12.0), theme::TEXT_SUB());
+            let check_rect = Rect::from_min_size(pos2(ix, card7.top() + 70.0), vec2(132.0, 38.0));
+            if widgets::button_at(ui, check_rect, ui.scope_id().with("settings_check_update"), "检查更新", Some(Icon::Refresh), ButtonKind::Secondary, true)
+                .on_hover_text("访问 GitHub Releases 检查 BT Wind 是否有新版本")
+                .clicked()
+            {
+                self.engine.check_app_update();
+                self.toast("正在检查新版本…", ToastKind::Info);
+            }
+            let diag_rect = Rect::from_min_size(pos2(check_rect.right() + 10.0, card7.top() + 70.0), vec2(148.0, 38.0));
+            if widgets::button_at(ui, diag_rect, ui.scope_id().with("settings_export_diag"), "导出诊断日志", Some(Icon::File), ButtonKind::Secondary, true)
+                .on_hover_text("保存到数据目录 diagnostics 文件夹")
+                .clicked()
+            {
+                match self.engine.export_diagnostics() {
+                    Ok(path) => {
+                        let msg = format!("诊断日志已导出：{}", path.display());
+                        self.toast(msg, ToastKind::Success);
+                    }
+                    Err(err) => self.toast(format!("导出诊断日志失败：{err:#}"), ToastKind::Error),
+                }
+            }
+            painter.text(pos2(card7.right() - pad, card7.top() + 119.0), Align2::RIGHT_CENTER, widgets::elide(&painter, &format!("当前版本 v{APP_VERSION}"), theme::font(11.5), iw), theme::font(11.5), theme::TEXT_MUTED());
+            painter.text(pos2(ix, card7.top() + 119.0), Align2::LEFT_CENTER, "所有诊断内容只保存在本地，不会自动上传", theme::font(11.5), theme::TEXT_MUTED());
         }
 
         ui.add_space(20.0);
@@ -657,6 +1035,6 @@ impl BtWindApp {
 }
 
 fn paint_card(painter: &egui::Painter, rect: Rect) {
-    painter.rect_filled(rect, 16, theme::SURFACE);
-    painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+    painter.rect_filled(rect, 16, theme::SURFACE());
+    painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER()), StrokeKind::Inside);
 }

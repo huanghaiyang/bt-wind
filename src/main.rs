@@ -35,6 +35,7 @@ fn run() -> anyhow::Result<()> {
 
     // 引擎初始化（恢复会话、加载归档、打开任务文件）放到后台线程，
     // 与窗口和 OpenGL 上下文初始化并行，避免任务较多时拖慢窗口出现。
+    let window_state = bt_wind::WindowState::load(&data_dir);
     let (engine_tx, engine_rx) = std::sync::mpsc::channel::<Result<Engine, String>>();
     std::thread::Builder::new()
         .name("bt-wind-init".to_string())
@@ -55,13 +56,19 @@ fn run() -> anyhow::Result<()> {
         })
         .context("创建启动初始化线程失败")?;
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title(APP_NAME)
+        .with_app_id("bt-wind")
+        .with_inner_size([1280.0, 820.0])
+        .with_min_inner_size([1060.0, 680.0])
+        .with_icon(load_icon());
+    if let Some(state) = window_state {
+        viewport = viewport
+            .with_inner_size([state.width, state.height])
+            .with_position([state.x, state.y]);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(APP_NAME)
-            .with_app_id("bt-wind")
-            .with_inner_size([1280.0, 820.0])
-            .with_min_inner_size([1060.0, 680.0])
-            .with_icon(load_icon()),
+        viewport,
         ..Default::default()
     };
 

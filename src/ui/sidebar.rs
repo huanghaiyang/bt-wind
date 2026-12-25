@@ -22,7 +22,7 @@ impl BtWindApp {
 
         // 顶部品牌区
         let logo_rect = Rect::from_min_size(pos2(rect.left() + 20.0, rect.top() + 26.0), vec2(42.0, 42.0));
-        painter.rect_filled(logo_rect, 13, theme::PRIMARY);
+        painter.rect_filled(logo_rect, 13, theme::PRIMARY());
         // 轻微高光叠层，让纯色图标更有层次。
         painter.rect_filled(
             Rect::from_min_size(logo_rect.min, vec2(42.0, 20.0)),
@@ -48,7 +48,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "纯下载 · 零打扰",
             theme::font(11.5),
-            theme::SIDEBAR_MUTED,
+            theme::SIDEBAR_MUTED(),
         );
 
         let mut target_page: Option<Page> = None;
@@ -62,7 +62,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "下载管理",
             theme::font(11.0),
-            theme::SIDEBAR_MUTED,
+            theme::SIDEBAR_MUTED(),
         );
         y += 22.0;
 
@@ -126,7 +126,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             "系统",
             theme::font(11.0),
-            theme::SIDEBAR_MUTED,
+            theme::SIDEBAR_MUTED(),
         );
         y += 22.0;
         let system_items = [
@@ -169,11 +169,11 @@ impl BtWindApp {
             pos2(rect.right() - 14.0, rect.bottom() - 18.0),
         );
         let painter = ui.painter();
-        painter.rect_filled(card_rect, 14, theme::SIDEBAR_CARD);
+        painter.rect_filled(card_rect, 14, theme::SIDEBAR_CARD());
         painter.rect_stroke(
             card_rect,
             14,
-            Stroke::new(1.0, theme::SIDEBAR_CARD_BORDER),
+            Stroke::new(1.0, theme::SIDEBAR_CARD_BORDER()),
             egui::StrokeKind::Inside,
         );
 
@@ -205,7 +205,7 @@ impl BtWindApp {
         let (dht_text, dht_color) = if self.boot_dht_enabled {
             ("已启用", Color32::from_rgb(126, 222, 196))
         } else {
-            ("已关闭", theme::SIDEBAR_TEXT)
+            ("已关闭", theme::SIDEBAR_TEXT())
         };
         paint_status_line_colored(
             painter,
@@ -228,13 +228,13 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             format!("v{APP_VERSION}  ·  本地运行  ·  无账号"),
             theme::font(10.5),
-            theme::SIDEBAR_MUTED,
+            theme::SIDEBAR_MUTED(),
         );
     }
 }
 
 fn paint_status_line(painter: &egui::Painter, left: f32, center_y: f32, label: &str, value: &str, right: f32) {
-    paint_status_line_colored(painter, left, center_y, label, value, theme::SIDEBAR_TEXT, right);
+    paint_status_line_colored(painter, left, center_y, label, value, theme::SIDEBAR_TEXT(), right);
 }
 
 fn paint_status_line_colored(
@@ -251,7 +251,7 @@ fn paint_status_line_colored(
         Align2::LEFT_CENTER,
         label,
         theme::font(11.5),
-        theme::SIDEBAR_MUTED,
+        theme::SIDEBAR_MUTED(),
     );
     painter.text(
         pos2(right, center_y),
@@ -278,27 +278,27 @@ fn paint_nav_item(
     let painter = ui.painter();
 
     if selected {
-        painter.rect_filled(rect, 11, theme::SIDEBAR_SELECTED);
+        painter.rect_filled(rect, 11, theme::SIDEBAR_SELECTED());
         painter.rect_filled(
             Rect::from_center_size(pos2(rect.left() + 1.5, rect.center().y), vec2(3.0, 19.0)),
             2,
-            theme::SIDEBAR_ACCENT,
+            theme::SIDEBAR_ACCENT(),
         );
     } else if hovered {
-        painter.rect_filled(rect, 11, theme::SIDEBAR_HOVER);
+        painter.rect_filled(rect, 11, theme::SIDEBAR_HOVER());
     }
 
     let icon_color = if selected {
-        theme::SIDEBAR_ACCENT
+        theme::SIDEBAR_ACCENT()
     } else if hovered {
         Color32::WHITE
     } else {
-        theme::SIDEBAR_TEXT
+        theme::SIDEBAR_TEXT()
     };
     let text_color = if selected || hovered {
         Color32::WHITE
     } else {
-        theme::SIDEBAR_TEXT
+        theme::SIDEBAR_TEXT()
     };
 
     icons::paint(
@@ -326,7 +326,7 @@ fn paint_nav_item(
             let count_color = if selected {
                 Color32::from_rgb(214, 228, 255)
             } else {
-                theme::SIDEBAR_MUTED
+                theme::SIDEBAR_MUTED()
             };
             painter.text(
                 pos2(rect.right() - 14.0, rect.center().y),

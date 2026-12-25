@@ -24,6 +24,7 @@ eframe = { version = "0.38.1", default-features = false, features = ["glow", "de
 futures-util = "0.3"
 librqbit = "9.1.0"
 percent-encoding = "2"
+raw-window-handle = "0.6"
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
 rfd = "0.18.0"
 serde = { version = "1.0", features = ["derive"] }

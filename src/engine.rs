@@ -31,7 +31,7 @@ use std::{
         mpsc as std_mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 type ManagedTorrentHandle = Arc<ManagedTorrent>;
@@ -225,6 +225,10 @@ pub struct TaskView {
     pub verify: VerifyState,
     /// 在线更新状态（BT 任务为 NotSupported）。
     pub update: UpdateState,
+    /// 正在并发队列中等待（暂停状态是调度器为排队而设置的，可自动恢复）。
+    pub queued: bool,
+    /// 单任务限速（KiB/s）；0 表示跟随全局与计划限速。
+    pub speed_limit_kib: u64,
 }
 
 impl TaskView {
@@ -321,6 +325,8 @@ struct TorrentParseJob {
     input: TorrentInput,
     target_dir: PathBuf,
     paused: bool,
+    /// 选择性下载的文件索引列表；None 表示全部下载。
+    only_files: Option<Vec<usize>>,
 }
 
 /// 解析完成、等待写入 librqbit 会话的任务。
@@ -330,6 +336,7 @@ struct ParsedTorrentJob {
     parsed: ParsedTorrent,
     target_dir: PathBuf,
     paused: bool,
+    only_files: Option<Vec<usize>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,6 +370,66 @@ struct ArchiveContext {
     completed: Arc<RwLock<HashSet<String>>>,
     /// 归档任务的只读文件视图缓存：大型种子可能有上万个文件，避免每次快照重复分配。
     file_views: Arc<RwLock<HashMap<String, Arc<Vec<FileView>>>>>,
+    /// 仅影响列表显示的任务别名（不重命名磁盘文件）。
+    aliases: Arc<RwLock<HashMap<String, String>>>,
+}
+
+/// 并发队列与限速调度共享状态。
+#[derive(Default)]
+struct QueueState {
+    /// 等待并发槽位的任务哈希，队首优先开始。
+    queued: Mutex<Vec<String>>,
+    /// 用户显式暂停的任务哈希：调度器不会自动恢复它们。
+    user_paused: Mutex<HashSet<String>>,
+    /// BT 单任务限速（KiB/s）；0 或不存在表示跟随全局。
+    bt_limits: Mutex<HashMap<String, u64>>,
+    /// 上一次应用到 librqbit 会话的全局限速（下载、上传 KiB/s）。
+    applied_limits: Mutex<(u64, u64)>,
+    /// 上一次已执行“全部完成”动作的任务哈希，避免重复关机/休眠。
+    completed_action_done: Mutex<HashSet<String>>,
+}
+
+impl QueueState {
+    fn is_queued(&self, info_hash: &str) -> bool {
+        self.queued
+            .lock()
+            .map(|list| list.iter().any(|hash| hash == info_hash))
+            .unwrap_or(false)
+    }
+
+    fn remove_from_queue(&self, info_hash: &str) {
+        if let Ok(mut list) = self.queued.lock() {
+            list.retain(|hash| hash != info_hash);
+        }
+    }
+
+    fn mark_user_paused(&self, info_hash: &str) {
+        self.remove_from_queue(info_hash);
+        if let Ok(mut paused) = self.user_paused.lock() {
+            paused.insert(info_hash.to_string());
+        }
+    }
+
+    fn clear_user_paused(&self, info_hash: &str) {
+        if let Ok(mut paused) = self.user_paused.lock() {
+            paused.remove(info_hash);
+        }
+    }
+
+    fn prune(&self, existing: &HashSet<String>) {
+        if let Ok(mut queued) = self.queued.lock() {
+            queued.retain(|hash| existing.contains(hash));
+        }
+        if let Ok(mut paused) = self.user_paused.lock() {
+            paused.retain(|hash| existing.contains(hash));
+        }
+        if let Ok(mut limits) = self.bt_limits.lock() {
+            limits.retain(|hash, _| existing.contains(hash));
+        }
+        if let Ok(mut done) = self.completed_action_done.lock() {
+            done.retain(|hash| existing.contains(hash));
+        }
+    }
 }
 
 impl ArchiveContext {
@@ -461,6 +528,60 @@ impl ArchiveContext {
             }
         }
     }
+
+    fn alias(&self, info_hash: &str) -> Option<String> {
+        self.aliases
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(info_hash).cloned())
+    }
+
+    fn rename(&self, info_hash: &str, new_name: &str) -> Result<()> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            bail!("任务名称不能为空");
+        }
+        if trimmed.chars().count() > 200 {
+            bail!("任务名称过长（最多 200 个字符）");
+        }
+        let mut guard = self
+            .aliases
+            .write()
+            .map_err(|_| anyhow!("任务名称状态锁已损坏"))?;
+        guard.insert(info_hash.to_string(), trimmed.to_string());
+        save_aliases(&self.data_dir, &guard)?;
+        Ok(())
+    }
+
+    fn remove_alias(&self, info_hash: &str) {
+        if let Ok(mut guard) = self.aliases.write() {
+            if guard.remove(info_hash).is_some() {
+                let _ = save_aliases(&self.data_dir, &guard);
+            }
+        }
+    }
+}
+
+const TASK_ALIASES_FILE: &str = "task_aliases.json";
+
+fn load_aliases(data_dir: &Path) -> HashMap<String, String> {
+    fs::read_to_string(data_dir.join(TASK_ALIASES_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<HashMap<String, String>>(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_aliases(data_dir: &Path, aliases: &HashMap<String, String>) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let text = serde_json::to_string_pretty(aliases).context("序列化任务名称失败")?;
+    let path = data_dir.join(TASK_ALIASES_FILE);
+    let tmp = data_dir.join("task_aliases.json.tmp");
+    fs::write(&tmp, text).context("写入任务名称失败")?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, serde_json::to_string_pretty(aliases)?)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
 }
 
 /// BT Wind 的下载引擎：拥有独立的 Tokio 运行时、librqbit 会话和事件通道。
@@ -489,6 +610,8 @@ pub struct Engine {
     torrent_parse_tx: std_mpsc::Sender<TorrentParseJob>,
     /// 添加请求的全局递增编号，用于将完成事件与界面上的后台提示精确对应。
     job_seq: AtomicU64,
+    /// 并发队列、暂停意图与单任务限速状态。
+    queue: Arc<QueueState>,
 }
 
 impl Engine {
@@ -535,7 +658,9 @@ impl Engine {
             records: Arc::new(RwLock::new(load_bt_archive(&data_dir))),
             completed: bt_completed,
             file_views: Arc::new(RwLock::new(HashMap::new())),
+            aliases: Arc::new(RwLock::new(load_aliases(&data_dir))),
         };
+        let queue = Arc::new(QueueState::default());
         sync_completed_cache_with_archive(&archive);
         crate::util::startup_profile("engine.new.archive_loaded");
         // 不再阻塞等待恢复任务的初始化/校验：完成态由缓存提示与后台观察者维护，
@@ -551,6 +676,7 @@ impl Engine {
             &archive,
             &bt_verify,
             &traffic,
+            &queue,
         )));
         crate::util::startup_profile("engine.new.initial_snapshot_done");
         let snapshot_stop = Arc::new(AtomicBool::new(false));
@@ -563,6 +689,7 @@ impl Engine {
             traffic.clone(),
             snapshot_cache.clone(),
             snapshot_stop.clone(),
+            queue.clone(),
         );
 
         // 种子解析队列：多个独立解析线程并行读取并解析 .torrent，解析结果进入单消费者的
@@ -632,11 +759,13 @@ impl Engine {
             snapshot_thread,
             torrent_parse_tx,
             job_seq: AtomicU64::new(1),
+            queue,
         };
         {
             let _entered = engine.runtime().enter();
             engine.spawn_restored_watchers();
         }
+        engine.spawn_queue_scheduler();
         if !deferred_paused.is_empty() {
             crate::util::startup_profile("engine.new.deferred_paused.scheduled");
             let session_for_paused = engine.session.clone();
@@ -712,6 +841,7 @@ impl Engine {
             &self.archive,
             &self.bt_verify,
             &self.traffic,
+            &self.queue,
         )
     }
 
@@ -722,6 +852,17 @@ impl Engine {
 
     /// 立即把待保存的流量账本写入磁盘（退出前调用）。
     pub fn flush_traffic(&self) {
+        self.traffic.flush();
+    }
+
+    /// 导出按天聚合的流量明细 CSV 到指定路径。
+    pub fn export_traffic_csv(&self, path: &Path) -> std::io::Result<()> {
+        self.traffic.export_csv_to(path)
+    }
+
+    /// 清空全部流量统计记录并立即写入磁盘。
+    pub fn clear_traffic(&self) {
+        self.traffic.clear();
         self.traffic.flush();
     }
 
@@ -753,8 +894,11 @@ impl Engine {
             Settings::validate_download_dir(&new_settings.download_dir)?;
 
         let old = self.settings();
+        // 任务拖拽顺序由 set_task_order 独立维护，设置页保存不应覆盖它。
+        new_settings.task_order = old.task_order.clone();
         let restart_required = old.listen_port != new_settings.listen_port
-            || old.dht_enabled != new_settings.dht_enabled;
+            || old.dht_enabled != new_settings.dht_enabled
+            || old.tray_enabled != new_settings.tray_enabled;
 
         new_settings.save(&self.data_dir)?;
 
@@ -766,12 +910,19 @@ impl Engine {
             *guard = new_settings.clone();
         }
 
+        // 应用定时/全局限速；HTTP 客户端根据代理、UA、Referer、Cookie 等设置重建。
+        let (download_kib, upload_kib) = new_settings.effective_limits();
         self.session
             .ratelimits
-            .set_download_bps(kib_to_bps_limit(new_settings.download_limit_kib));
+            .set_download_bps(kib_to_bps_limit(download_kib));
         self.session
             .ratelimits
-            .set_upload_bps(kib_to_bps_limit(new_settings.upload_limit_kib));
+            .set_upload_bps(kib_to_bps_limit(upload_kib));
+        if let Ok(mut applied) = self.queue.applied_limits.lock() {
+            *applied = (download_kib, upload_kib);
+        }
+        self.http.rebuild_client();
+        self.request_snapshot_refresh();
 
         Ok(SettingsOutcome {
             restart_required,
@@ -779,8 +930,422 @@ impl Engine {
         })
     }
 
+    /// 在后台启动并发队列与限速调度器（每 500ms 校正一次）。
+    fn spawn_queue_scheduler(&self) {
+        let session = self.session.clone();
+        let settings = self.settings.clone();
+        let archive = self.archive.clone();
+        let http = self.http.clone();
+        let queue = self.queue.clone();
+        let cache = self.snapshot_cache.clone();
+        let stop = self.snapshot_stop.clone();
+        let events_tx = self.events_tx.clone();
+        let _guard = self.runtime().enter();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // 只有在本设置生效期间实际观察到进行中的任务，全部完成后才执行动作，
+            // 避免任务早已全部完成时仅切换设置就立刻休眠或关机。
+            let mut saw_active_for_action = false;
+            loop {
+                ticker.tick().await;
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                let settings_val = settings.read().map(|s| s.clone()).unwrap_or_default();
+                let views = cache.read().map(|v| v.clone()).unwrap_or_default();
+                let existing: HashSet<String> =
+                    views.iter().map(|t| t.info_hash.clone()).collect();
+                queue.prune(&existing);
+
+                // 1) 同步 BT 会话限速：全局/计划限速 + 单任务限速（在只有一个/少量任务时精确生效）。
+                let (global_dl, global_ul) = settings_val.effective_limits();
+                let bt_limits = queue.bt_limits.lock().map(|m| m.clone()).unwrap_or_default();
+                let active_bt: Vec<&TaskView> = views
+                    .iter()
+                    .filter(|t| {
+                        t.kind == TaskKind::Torrent
+                            && matches!(
+                                t.status,
+                                TaskStatus::Downloading
+                                    | TaskStatus::Checking
+                                    | TaskStatus::FetchingMetadata
+                            )
+                    })
+                    .collect();
+                let any_bt_limited = active_bt
+                    .iter()
+                    .any(|t| bt_limits.get(&t.info_hash).copied().unwrap_or(0) > 0);
+                let effective_bt_dl = if !any_bt_limited {
+                    global_dl
+                } else {
+                    let limited_sum: u64 = active_bt
+                        .iter()
+                        .filter_map(|t| bt_limits.get(&t.info_hash).copied().filter(|v| *v > 0))
+                        .sum();
+                    let has_unlimited = active_bt.iter().any(|t| {
+                        bt_limits.get(&t.info_hash).copied().unwrap_or(0) == 0
+                    });
+                    if has_unlimited {
+                        if global_dl > 0 {
+                            global_dl.min(limited_sum.max(1))
+                        } else {
+                            limited_sum.max(1)
+                        }
+                    } else {
+                        limited_sum.max(1)
+                    }
+                };
+                if let Ok(mut applied) = queue.applied_limits.lock() {
+                    if *applied != (effective_bt_dl, global_ul) {
+                        session
+                            .ratelimits
+                            .set_download_bps(kib_to_bps_limit(effective_bt_dl));
+                        session
+                            .ratelimits
+                            .set_upload_bps(kib_to_bps_limit(global_ul));
+                        *applied = (effective_bt_dl, global_ul);
+                    }
+                }
+
+                // 2) 并发上限调度。
+                let limit = settings_val.max_concurrent_downloads as usize;
+                let active_tasks: Vec<TaskView> = views
+                    .iter()
+                    .filter(|t| {
+                        t.status.is_active()
+                            && !t.queued
+                            && !t.is_operating()
+                    })
+                    .cloned()
+                    .collect();
+                let mut active = active_tasks.len();
+                if limit > 0 && active > limit {
+                    // 保留较早的任务，暂停最新的超额任务并放入队尾等待。
+                    let mut ordered = active_tasks.clone();
+                    ordered.sort_by_key(|t| t.id);
+                    let excess = active - limit;
+                    for task in ordered.iter().rev().take(excess) {
+                        if !queue.is_queued(&task.info_hash) {
+                            if let Ok(mut list) = queue.queued.lock() {
+                                list.push(task.info_hash.clone());
+                            }
+                        }
+                        let hash = task.info_hash.clone();
+                        let result = if task.kind == TaskKind::Http {
+                            http.pause_task(&hash).await
+                        } else {
+                            pause_bt_task(&session, &archive, &hash).await
+                        };
+                        if let Err(err) = result {
+                            tracing::warn!(hash = %hash, error = %err, "并发队列暂停超额任务失败");
+                            queue.remove_from_queue(&hash);
+                        }
+                    }
+                    active = limit;
+                }
+                // 填充空闲并发槽位：队首优先。
+                loop {
+                    if limit > 0 && active >= limit {
+                        break;
+                    }
+                    let next_hash = {
+                        let mut list = match queue.queued.lock() {
+                            Ok(list) => list,
+                            Err(_) => break,
+                        };
+                        if list.is_empty() {
+                            break;
+                        }
+                        let hash = list.remove(0);
+                        hash
+                    };
+                    let Some(view) = views.iter().find(|t| t.info_hash == next_hash) else {
+                        continue;
+                    };
+                    if view.finished || view.status.is_completed() {
+                        continue;
+                    }
+                    if queue
+                        .user_paused
+                        .lock()
+                        .map(|set| set.contains(&next_hash))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    let result = if view.kind == TaskKind::Http {
+                        http.resume_task(&next_hash).await
+                    } else {
+                        resume_task_inner(&session, &settings, &archive, &next_hash).await
+                    };
+                    match result {
+                        Ok(()) => active += 1,
+                        Err(err) => {
+                            let _ = events_tx.send(EngineEvent::ActionFailed {
+                                action: "队列调度".to_string(),
+                                message: format!("{err:#}"),
+                            });
+                        }
+                    }
+                }
+
+                // 3) 全部任务完成后的一次性动作（关机/休眠/打开）。
+                if settings_val.after_complete == crate::settings::AfterComplete::None {
+                    saw_active_for_action = false;
+                } else {
+                    let active_left = views.iter().any(|t| !t.finished);
+                    if active_left {
+                        saw_active_for_action = true;
+                    } else if saw_active_for_action && !views.is_empty() {
+                        let mut done = match queue.completed_action_done.lock() {
+                            Ok(done) => done,
+                            Err(_) => continue,
+                        };
+                        let signature = format!(
+                            "{}:{}:{}",
+                            views.len(),
+                            views.iter().map(|t| t.id).sum::<usize>(),
+                            views
+                                .iter()
+                                .map(|t| t.finished as u8)
+                                .sum::<u8>()
+                        );
+                        if !done.contains(&signature) {
+                            done.insert(signature);
+                            drop(done);
+                            saw_active_for_action = false;
+                            let action = settings_val.after_complete;
+                            let path = views
+                                .iter()
+                                .find(|t| t.kind == TaskKind::Http)
+                                .or_else(|| views.first())
+                                .map(|t| t.content_path.clone())
+                                .unwrap_or_default();
+                            let tx = events_tx.clone();
+                            tokio::task::spawn_blocking(move || {
+                                if let Some(detail) =
+                                    crate::util::perform_after_complete(action, &path)
+                                {
+                                    let _ = tx.send(EngineEvent::Notice { message: detail });
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    /// 暂停全部未完成任务（包含排队中的任务）。
+    pub fn pause_all(&self) {
+        let tasks = self.cached_snapshot();
+        for task in tasks {
+            if task.finished || task.status.is_completed() || task.is_operating() {
+                continue;
+            }
+            self.queue.mark_user_paused(&task.info_hash);
+            if matches!(task.status, TaskStatus::Paused) {
+                continue;
+            }
+            self.pause_task(task.info_hash.clone());
+        }
+        self.request_snapshot_refresh();
+    }
+
+    /// 继续全部已暂停任务；超过并发上限的任务会自动进入队列依次开始。
+    pub fn resume_all(&self) {
+        let tasks = self.cached_snapshot();
+        for task in tasks {
+            if task.finished || task.is_operating() {
+                continue;
+            }
+            if matches!(task.status, TaskStatus::Paused | TaskStatus::Error(_)) {
+                self.resume_task(task.info_hash.clone());
+            }
+        }
+        self.request_snapshot_refresh();
+    }
+
+    /// 将队列中的某个任务置顶（若任务处于用户暂停状态，也会清除暂停并加入队首）。
+    pub fn promote_task(&self, info_hash: String) {
+        self.queue.clear_user_paused(&info_hash);
+        if let Ok(mut list) = self.queue.queued.lock() {
+            list.retain(|hash| hash != &info_hash);
+            list.insert(0, info_hash);
+        }
+        self.request_snapshot_refresh();
+    }
+
+    /// 修改任务在列表中的显示名称（不重命名磁盘文件）。
+    pub fn rename_task(&self, info_hash: String, new_name: String) -> Result<()> {
+        self.archive.rename(&info_hash, &new_name)?;
+        self.request_snapshot_refresh();
+        Ok(())
+    }
+
+    /// 设置单任务限速（KiB/s，0 表示跟随全局/计划限速）。
+    pub fn set_task_speed_limit(&self, info_hash: String, limit_kib: u64) {
+        let limit_kib = limit_kib.min(crate::settings::MAX_LIMIT_KIB);
+        if self.http.contains(&info_hash) {
+            let http = self.http.clone();
+            let tx = self.events_tx.clone();
+            self.runtime().spawn(async move {
+                if let Err(err) = http.set_speed_limit(&info_hash, limit_kib).await {
+                    let _ = tx.send(EngineEvent::ActionFailed {
+                        action: "设置任务限速".to_string(),
+                        message: format!("{err:#}"),
+                    });
+                }
+            });
+        } else {
+            if let Ok(mut limits) = self.queue.bt_limits.lock() {
+                if limit_kib == 0 {
+                    limits.remove(&info_hash);
+                } else {
+                    limits.insert(info_hash, limit_kib);
+                }
+            }
+        }
+        self.request_snapshot_refresh();
+    }
+
+    /// 保存用户拖拽后的任务顺序。
+    pub fn set_task_order(&self, order: Vec<String>) {
+        let mut settings = self.settings();
+        settings.task_order = order;
+        settings.normalize();
+        settings.save(&self.data_dir).ok();
+        if let Ok(mut guard) = self.settings.write() {
+            guard.task_order = settings.task_order;
+        }
+    }
+
+    /// 一键导出不含隐私内容的诊断日志（返回导出的文件路径）。
+    pub fn export_diagnostics(&self) -> Result<PathBuf> {
+        let settings = self.settings();
+        let views = self.cached_snapshot();
+        let traffic = self.traffic.snapshot();
+        let now = chrono::Local::now();
+        let mut text = String::new();
+        text.push_str("BT Wind 诊断报告（不含链接、Cookie、代理地址等隐私内容）\n");
+        text.push_str(&format!("生成时间：{}\n", now.format("%Y-%m-%d %H:%M:%S")));
+        text.push_str(&format!("版本：v{}\n", crate::settings::APP_VERSION));
+        text.push_str(&format!(
+            "系统：{} {}\n",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        ));
+        text.push_str(&format!(
+            "监听端口：{}；DHT：{}；HTTP 连接数：{}；并发上限：{}；代理模式：{:?}\n",
+            self.listening_port()
+                .map(|p| p.to_string())
+                .unwrap_or_else(|| "未启动".to_string()),
+            settings.dht_enabled,
+            settings.http_connections,
+            settings.max_concurrent_downloads,
+            settings.proxy_mode
+        ));
+        text.push_str(&format!(
+            "全局限速：下载 {} KiB/s / 上传 {} KiB/s（当前生效：{} / {}）；定时限速：{}；主题：{:?}\n",
+            settings.download_limit_kib,
+            settings.upload_limit_kib,
+            settings.effective_limits().0,
+            settings.effective_limits().1,
+            settings.schedule_enabled,
+            settings.theme
+        ));
+        text.push_str(&format!(
+            "任务统计：共 {} 个（下载中 {}，暂停 {}，已完成 {}，异常 {}）\n",
+            views.len(),
+            views
+                .iter()
+                .filter(|t| matches!(t.status, TaskStatus::Downloading | TaskStatus::Checking | TaskStatus::FetchingMetadata))
+                .count(),
+            views
+                .iter()
+                .filter(|t| matches!(t.status, TaskStatus::Paused))
+                .count(),
+            views
+                .iter()
+                .filter(|t| matches!(t.status, TaskStatus::Completed) && t.finished)
+                .count(),
+            views
+                .iter()
+                .filter(|t| matches!(t.status, TaskStatus::Error(_)))
+                .count()
+        ));
+        text.push_str(&format!(
+            "累计流量：下载 {} 字节 / 上传 {} 字节；HTTP {} / BT {}\n",
+            traffic.total.downloaded_bytes,
+            traffic.total.uploaded_bytes,
+            traffic.http.total(),
+            traffic.bt.total()
+        ));
+        for (index, task) in views.iter().enumerate() {
+            let status = match &task.status {
+                TaskStatus::Downloading => "下载中".to_string(),
+                TaskStatus::Paused => "已暂停".to_string(),
+                TaskStatus::Completed => "已完成".to_string(),
+                TaskStatus::Error(_) => "异常".to_string(),
+                TaskStatus::Checking => "校验中".to_string(),
+                TaskStatus::FetchingMetadata => "获取元数据中".to_string(),
+            };
+            text.push_str(&format!(
+                "  #{} {} | 协议={:?} | 状态={} | 大小={} | 进度={} | 排队={} | 上传={}\n",
+                index + 1,
+                crate::util::short_hash(&task.info_hash),
+                task.kind,
+                status,
+                task.total_bytes,
+                task.progress_bytes,
+                task.queued,
+                task.uploaded_bytes
+            ));
+        }
+        let dir = self.data_dir.join("diagnostics");
+        fs::create_dir_all(&dir)?;
+        let path = dir.join(format!("diagnostics-{}.txt", now.format("%Y%m%d-%H%M%S")));
+        fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// 手动检查是否有新版本（仅访问 GitHub Releases，不包含任何遥测/上报）。
+    pub fn check_app_update(&self) {
+        let http = self.http.clone();
+        let tx = self.events_tx.clone();
+        self.runtime().spawn(async move {
+            let result = check_latest_release(&http).await;
+            let message = match result {
+                Ok(Some(tag)) => {
+                    format!(
+                        "发现新版本 {tag}（当前 v{}），可前往 GitHub Releases 下载",
+                        crate::settings::APP_VERSION
+                    )
+                }
+                Ok(None) => format!(
+                    "当前已是最新版本（v{}）",
+                    crate::settings::APP_VERSION
+                ),
+                Err(err) => format!("检查更新失败：{}", format!("{err:#}")),
+            };
+            let _ = tx.send(EngineEvent::Notice { message });
+        });
+    }
+
     /// 添加磁力链接（或 40 位 BTv1 特征码）。解析元数据可能是耗时操作，全部在后台执行。
     pub fn add_magnet(&self, text: String, target_dir: PathBuf, paused: bool) -> u64 {
+        self.add_magnet_with_files(text, target_dir, paused, None)
+    }
+
+    /// 添加磁力链接，并可在获取元数据后只下载指定的文件索引（`only_files`）。
+    pub fn add_magnet_with_files(
+        &self,
+        text: String,
+        target_dir: PathBuf,
+        paused: bool,
+        only_files: Option<Vec<usize>>,
+    ) -> u64 {
         let job_id = self.next_job_id();
         let session = self.session.clone();
         let settings = self.settings.clone();
@@ -795,6 +1360,7 @@ impl Engine {
                 &target_dir,
                 paused,
                 None,
+                only_files,
             )
             .await
             {
@@ -819,16 +1385,49 @@ impl Engine {
 
     /// 添加 .torrent 文件内容。实际解析和写盘都在后台队列中完成，不会阻塞调用线程。
     pub fn add_torrent(&self, bytes: Vec<u8>, target_dir: PathBuf, paused: bool) -> u64 {
+        self.add_torrent_with_files(bytes, target_dir, paused, None)
+    }
+
+    /// 添加 .torrent 文件内容，`only_files` 指定只下载的文件索引（None 为全部）。
+    pub fn add_torrent_with_files(
+        &self,
+        bytes: Vec<u8>,
+        target_dir: PathBuf,
+        paused: bool,
+        only_files: Option<Vec<usize>>,
+    ) -> u64 {
         let job_id = self.next_job_id();
-        self.enqueue_torrent_job(job_id, TorrentInput::Bytes(bytes), target_dir, paused);
+        self.enqueue_torrent_job(
+            job_id,
+            TorrentInput::Bytes(bytes),
+            target_dir,
+            paused,
+            only_files,
+        );
         job_id
     }
 
     /// 添加本地 `.torrent` 文件路径。文件读取与元数据解析由多线程解析池异步完成，
     /// 界面线程无需等待大种子的读盘/解码，也不会漏掉同一批拖入的后续种子。
     pub fn add_torrent_file(&self, path: PathBuf, target_dir: PathBuf, paused: bool) -> u64 {
+        self.add_torrent_file_with_files(path, target_dir, paused, None)
+    }
+
+    pub fn add_torrent_file_with_files(
+        &self,
+        path: PathBuf,
+        target_dir: PathBuf,
+        paused: bool,
+        only_files: Option<Vec<usize>>,
+    ) -> u64 {
         let job_id = self.next_job_id();
-        self.enqueue_torrent_job(job_id, TorrentInput::Path(path), target_dir, paused);
+        self.enqueue_torrent_job(
+            job_id,
+            TorrentInput::Path(path),
+            target_dir,
+            paused,
+            only_files,
+        );
         job_id
     }
 
@@ -842,12 +1441,14 @@ impl Engine {
         input: TorrentInput,
         target_dir: PathBuf,
         paused: bool,
+        only_files: Option<Vec<usize>>,
     ) {
         let job = TorrentParseJob {
             job_id,
             input,
             target_dir,
             paused,
+            only_files,
         };
         if self.torrent_parse_tx.send(job).is_err() {
             let _ = self.events_tx.send(EngineEvent::AddFailed {
@@ -908,6 +1509,8 @@ impl Engine {
         if self.reject_if_migrating(&info_hash, "暂停任务") {
             return;
         }
+        self.queue.mark_user_paused(&info_hash);
+        self.request_snapshot_refresh();
         if self.http.contains(&info_hash) {
             let http = self.http.clone();
             let tx = self.events_tx.clone();
@@ -938,6 +1541,34 @@ impl Engine {
         if self.reject_if_migrating(&info_hash, "继续下载") {
             return;
         }
+        self.queue.clear_user_paused(&info_hash);
+        let limit = self
+            .settings
+            .read()
+            .map(|s| s.max_concurrent_downloads as usize)
+            .unwrap_or(0);
+        let already_queued = self.queue.is_queued(&info_hash);
+        if limit > 0 {
+            let active = self
+                .cached_snapshot()
+                .iter()
+                .filter(|task| {
+                    task.status.is_active()
+                        && !task.queued
+                        && !task.is_operating()
+                        && task.info_hash != info_hash
+                })
+                .count();
+            if already_queued || active >= limit {
+                if let Ok(mut list) = self.queue.queued.lock() {
+                    list.retain(|hash| hash != &info_hash);
+                    list.insert(0, info_hash);
+                }
+                self.request_snapshot_refresh();
+                return;
+            }
+        }
+        self.queue.remove_from_queue(&info_hash);
         if self.http.contains(&info_hash) {
             let http = self.http.clone();
             let tx = self.events_tx.clone();
@@ -1663,6 +2294,7 @@ fn spawn_snapshot_thread(
     traffic: Arc<TrafficStore>,
     cache: Arc<RwLock<Vec<TaskView>>>,
     stop: Arc<AtomicBool>,
+    queue: Arc<QueueState>,
 ) -> Option<thread::Thread> {
     thread::Builder::new()
         .name("bt-wind-snapshot".to_string())
@@ -1675,6 +2307,7 @@ fn spawn_snapshot_thread(
                     &archive,
                     &bt_verify,
                     &traffic,
+                    &queue,
                 );
                 if let Ok(mut guard) = cache.write() {
                     *guard = snapshot;
@@ -1706,6 +2339,7 @@ fn snapshot_all(
     archive: &ArchiveContext,
     bt_verify: &Arc<RwLock<HashMap<String, VerifyState>>>,
     traffic: &TrafficStore,
+    queue: &QueueState,
 ) -> Vec<TaskView> {
     let mut tasks = snapshot_from_session(session, archive, bt_verify);
     let mut present: HashSet<String> = tasks.iter().map(|task| task.info_hash.clone()).collect();
@@ -1739,7 +2373,32 @@ fn snapshot_all(
             }
         }
     }
+    // 应用显示别名、排队标记与 BT 单任务限速。
+    let bt_limits = queue.bt_limits.lock().map(|m| m.clone()).unwrap_or_default();
+    for task in &mut tasks {
+        if let Some(alias) = archive.alias(&task.info_hash) {
+            task.name = alias;
+        }
+        task.queued = queue.is_queued(&task.info_hash);
+        if task.kind == TaskKind::Torrent {
+            task.speed_limit_kib = bt_limits.get(&task.info_hash).copied().unwrap_or(0);
+        }
+    }
     tasks.sort_by_key(|task| task.id);
+    // 把 BT 任务的进度/上传增量归因到任务 Top 榜（HTTP 在收到数据时已经按任务名记账）。
+    let bt_entries: Vec<(String, String, u64, u64)> = tasks
+        .iter()
+        .filter(|task| task.kind == TaskKind::Torrent)
+        .map(|task| {
+            (
+                task.info_hash.clone(),
+                task.name.clone(),
+                task.progress_bytes,
+                task.uploaded_bytes,
+            )
+        })
+        .collect();
+    traffic.observe_bt_task_totals(&bt_entries);
     sample_bt_traffic(session, traffic);
     tasks
 }
@@ -1776,6 +2435,8 @@ fn archived_task_view(
         migrating: false,
         verify: verify.clone(),
         update: UpdateState::NotSupported,
+        queued: false,
+        speed_limit_kib: 0,
     };
     match verify {
         VerifyState::Checking => {
@@ -2968,6 +3629,41 @@ async fn resume_handle(session: &Arc<Session>, handle: &ManagedTorrentHandle) ->
     }
 }
 
+/// 手动检查 GitHub 最新 Release；不发送任何设备/任务信息。
+async fn check_latest_release(http: &HttpManager) -> Result<Option<String>> {
+    let response = tokio::time::timeout(
+        Duration::from_secs(15),
+        http.client_handle()
+            .get("https://api.github.com/repos/huanghaiyang/bt-wind/releases/latest")
+            .header("Accept", "application/vnd.github+json")
+            .send(),
+    )
+    .await
+    .map_err(|_| anyhow!("连接 GitHub 超时"))?
+    .map_err(|err| anyhow!("请求 GitHub 失败：{err}"))?;
+    let status = response.status();
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !status.is_success() {
+        bail!("GitHub 返回 HTTP {}", status.as_u16());
+    }
+    let value: serde_json::Value = response.json().await.context("解析 Release 信息失败")?;
+    let Some(tag) = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+    else {
+        return Ok(None);
+    };
+    let latest = tag.trim_start_matches(['v', 'V']);
+    if latest == crate::settings::APP_VERSION {
+        Ok(None)
+    } else {
+        Ok(Some(tag))
+    }
+}
+
 fn remove_archive_metadata(archive: &ArchiveContext, info_hash: &str) -> Result<()> {
     archive.remove_save(info_hash)?;
     let torrent_path = archive.torrent_path(info_hash);
@@ -3117,6 +3813,7 @@ async fn do_add_magnet(
     target_dir: &Path,
     paused: bool,
     initial_peers: Option<Vec<SocketAddr>>,
+    only_files: Option<Vec<usize>>,
 ) -> Result<AddedTask> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -3175,6 +3872,12 @@ async fn do_add_magnet(
         initial_peers: initial_peers.clone(),
         ..Default::default()
     };
+    let selected_files = only_files.map(|list| {
+        let mut list = list;
+        list.sort_unstable();
+        list.dedup();
+        list
+    });
     let list_response = tokio::time::timeout(
         ADD_TIMEOUT,
         session.add_torrent(AddTorrent::from_url(normalized.clone()), Some(list_options)),
@@ -3232,6 +3935,7 @@ async fn do_add_magnet(
         overwrite: true,
         output_folder: Some(path_to_string(&output_dir)?),
         initial_peers,
+        only_files: selected_files,
         ..Default::default()
     };
     let response = session
@@ -3277,6 +3981,7 @@ async fn do_add_torrent(
         target_dir,
         paused,
         initial_peers,
+        None,
     )
     .await
 }
@@ -3293,6 +3998,7 @@ async fn do_add_parsed_torrent(
     target_dir: &Path,
     paused: bool,
     initial_peers: Option<Vec<SocketAddr>>,
+    only_files: Option<Vec<usize>>,
 ) -> Result<AddedTask> {
     if bytes.is_empty() {
         bail!("种子文件为空");
@@ -3329,11 +4035,18 @@ async fn do_add_parsed_torrent(
     fs::create_dir_all(&output_dir)
         .with_context(|| format!("无法创建下载目录 {}", output_dir.display()))?;
 
+    let selected_files = only_files.and_then(|list| {
+        let mut list = list;
+        list.sort_unstable();
+        list.dedup();
+        (!list.is_empty()).then_some(list)
+    });
     let options = AddTorrentOptions {
         paused: false,
         overwrite: true,
         output_folder: Some(path_to_string(&output_dir)?),
         initial_peers,
+        only_files: selected_files,
         ..Default::default()
     };
     let response = session
@@ -3382,6 +4095,7 @@ fn run_torrent_parse_worker(
             input,
             target_dir,
             paused,
+            only_files,
         } = job;
 
         let outcome = std::panic::catch_unwind(AssertUnwindSafe(
@@ -3407,6 +4121,7 @@ fn run_torrent_parse_worker(
                         parsed,
                         target_dir,
                         paused,
+                        only_files,
                     })
                     .is_err()
                 {
@@ -3442,6 +4157,7 @@ async fn run_torrent_add_worker(
             parsed,
             target_dir,
             paused,
+            only_files,
         } = job;
         let outcome = AssertUnwindSafe(do_add_parsed_torrent(
             &session,
@@ -3452,6 +4168,7 @@ async fn run_torrent_add_worker(
             &target_dir,
             paused,
             None,
+            only_files,
         ))
         .catch_unwind()
         .await;
@@ -3506,12 +4223,37 @@ fn spawn_completion_watcher(
         return;
     }
     tokio::spawn(async move {
-        if handle.wait_until_completed().await.is_ok() {
-            let stop_seeding = settings
+        if handle.wait_until_completed().await.is_err() {
+            return;
+        }
+        // 下载完成后的动作只执行一次（默认 None 不执行任何操作）。
+        let action = settings
+            .read()
+            .map(|s| s.after_complete)
+            .unwrap_or(crate::settings::AfterComplete::None);
+        if action != crate::settings::AfterComplete::None {
+            let path = handle.output_folder().to_path_buf();
+            tokio::task::spawn_blocking(move || {
+                let _ = crate::util::perform_after_complete(action, &path);
+            });
+        }
+        let seeding_started = Instant::now();
+        let hash = handle.info_hash().as_string();
+        loop {
+            let (stop_seeding, ratio_limit, time_limit_minutes) = settings
                 .read()
-                .map(|s| s.stop_seeding)
-                .unwrap_or(true);
-            if stop_seeding {
+                .map(|s| (s.stop_seeding, s.seed_ratio_limit, s.seed_time_limit_minutes))
+                .unwrap_or((true, 0.0, 0));
+            let stats = handle.stats();
+            let ratio = if stats.progress_bytes > 0 {
+                stats.uploaded_bytes as f64 / stats.progress_bytes as f64
+            } else {
+                0.0
+            };
+            let ratio_reached = ratio_limit > 0.0 && ratio >= ratio_limit;
+            let time_reached = time_limit_minutes > 0
+                && seeding_started.elapsed().as_secs() >= time_limit_minutes.saturating_mul(60);
+            if stop_seeding || ratio_reached || time_reached {
                 if archive_completed_handle(&session, &handle, &archive)
                     .await
                     .is_err()
@@ -3519,7 +4261,13 @@ fn spawn_completion_watcher(
                     // 归档失败时保持旧行为：至少暂停做种，避免继续上传。
                     let _ = session.pause(&handle).await;
                 }
+                break;
             }
+            // 任务可能已被用户删除/归档；会话里不存在时停止观察。
+            if find_handle(&session, &hash).is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
     });
 }
@@ -3687,6 +4435,8 @@ fn observe_task_view(handle: &ManagedTorrentHandle, completed_hint: bool) -> Tas
             migrating: false,
             verify: VerifyState::NotChecked,
             update: UpdateState::NotSupported,
+            queued: false,
+            speed_limit_kib: 0,
         },
         initializing,
         actual_finished,
@@ -3804,6 +4554,7 @@ mod tests {
             listen_port: 0,
             dht_enabled: false,
             stop_seeding: true,
+            ..Settings::default()
         }
     }
 
@@ -4181,6 +4932,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         assert!(!added.already_managed);
@@ -4232,6 +4984,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         assert!(duplicate.already_managed);
@@ -4569,6 +5322,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         let hash = added.info_hash.clone();
@@ -4665,6 +5419,8 @@ mod tests {
         let server = TestHttpServer::start(payload.clone(), "http-test-file.bin", false);
         let mut settings = test_settings(&dir.path);
         settings.download_limit_kib = 128;
+        // 本用例验证的是单连接下载中途暂停的断点一致性；多连接分段另有独立用例覆盖。
+        settings.http_connections = 1;
         let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
         let url = server.url();
         let target = engine.download_dir();
@@ -4805,6 +5561,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         let hash = added.info_hash.clone();
@@ -4891,6 +5648,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         let hash = added.info_hash.clone();
@@ -4962,31 +5720,19 @@ mod tests {
         let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
         engine.add_http(server.url(), engine.download_dir(), false);
 
-        let snapshot = wait_for(&engine, 15, |tasks| {
-            tasks
-                .iter()
-                .any(|t| t.kind == TaskKind::Http && matches!(t.status, TaskStatus::Error(_)))
+        let snapshot = wait_for(&engine, 20, |tasks| {
+            tasks.iter().any(|t| {
+                t.kind == TaskKind::Http
+                    && t.status.is_completed()
+                    && t.progress_bytes == payload.len() as u64
+            })
         });
         let task = snapshot
             .iter()
             .find(|t| t.kind == TaskKind::Http)
             .unwrap();
-        assert!(
-            task.progress_bytes > 0 && task.progress_bytes < payload.len() as u64,
-            "首次连接应在中途断开：进度 {} / {}",
-            task.progress_bytes,
-            payload.len()
-        );
-        let hash = task.info_hash.clone();
-
-        engine.resume_task(hash.clone());
-        wait_for(&engine, 20, |tasks| {
-            tasks.iter().any(|t| {
-                t.info_hash == hash
-                    && t.status.is_completed()
-                    && t.progress_bytes == payload.len() as u64
-            })
-        });
+        assert_eq!(task.progress_bytes, payload.len() as u64);
+        assert!(task.error.is_none());
         let file_path = engine.download_dir().join("resume-test.bin");
         assert_eq!(fs::read(&file_path).unwrap(), payload);
     }
@@ -5007,6 +5753,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         let hash = added.info_hash.clone();
@@ -5544,6 +6291,7 @@ mod tests {
                 &engine.download_dir(),
                 false,
                 Some(vec![seed.addr]),
+                None,
             ))
             .unwrap();
         let hash = added.info_hash.clone();
@@ -5569,5 +6317,182 @@ mod tests {
         let reloaded = TrafficStore::load(&dir.path.join("data")).snapshot();
         assert_eq!(reloaded.total, traffic.total);
         seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
+    fn queue_limits_concurrency_and_promote_moves_task_to_front() {
+        let dir = TestDir::new("queue-concurrency");
+        let payload = http_test_payload(96 * 1024);
+        let servers: Vec<TestHttpServer> = (0..3)
+            .map(|i| TestHttpServer::start(payload.clone(), &format!("queue-{i}.bin"), false))
+            .collect();
+        let mut settings = test_settings(&dir.path);
+        settings.max_concurrent_downloads = 1;
+        settings.download_limit_kib = 1;
+        let engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        for server in &servers {
+            engine.add_http(server.url(), engine.download_dir(), false);
+        }
+        let snapshot = wait_for(&engine, 20, |tasks| {
+            let http: Vec<&TaskView> = tasks.iter().filter(|t| t.kind == TaskKind::Http).collect();
+            http.len() == 3
+                && http
+                    .iter()
+                    .filter(|t| matches!(t.status, TaskStatus::Downloading) && !t.queued)
+                    .count()
+                    == 1
+                && http.iter().filter(|t| t.queued).count() == 2
+        });
+        let active = snapshot
+            .iter()
+            .find(|t| t.kind == TaskKind::Http && matches!(t.status, TaskStatus::Downloading) && !t.queued)
+            .unwrap()
+            .info_hash
+            .clone();
+        let promoted = snapshot
+            .iter()
+            .filter(|t| t.kind == TaskKind::Http)
+            .max_by_key(|t| t.id)
+            .unwrap()
+            .info_hash
+            .clone();
+        engine.promote_task(promoted.clone());
+        assert_eq!(
+            engine.queue.queued.lock().unwrap().first().cloned(),
+            Some(promoted.clone()),
+            "置顶后该任务应排在队首"
+        );
+        engine.pause_task(active);
+        let after = wait_for(&engine, 20, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == promoted && matches!(t.status, TaskStatus::Downloading) && !t.queued)
+        });
+        assert!(
+            after
+                .iter()
+                .any(|t| t.info_hash == promoted && matches!(t.status, TaskStatus::Downloading) && !t.queued),
+            "暂停正在下载的任务后，队首的置顶任务应自动开始"
+        );
+        engine.pause_all();
+    }
+
+    #[test]
+    fn bt_only_files_downloads_selected_and_rename_updates_display_name() {
+        let dir = TestDir::new("bt-only-files");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let parsed = parse_torrent_bytes(&seed.torrent_bytes).unwrap();
+        let notes_index = parsed
+            .files
+            .iter()
+            .position(|f| f.path.ends_with("notes.txt"))
+            .expect("种子中应包含 notes.txt");
+        let added = engine
+            .runtime()
+            .block_on(do_add_parsed_torrent(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.torrent_bytes,
+                &parsed,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+                Some(vec![notes_index]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        wait_archived(&engine, &hash);
+        let content = dir.path.join("downloads").join("sample-release");
+        assert_eq!(
+            fs::read(content.join("sub").join("notes.txt")).unwrap(),
+            seed.small,
+            "被勾选的文件应完整下载"
+        );
+        let hello = content.join("hello.txt");
+        if hello.exists() {
+            assert_eq!(
+                fs::metadata(&hello).unwrap().len(),
+                0,
+                "未勾选的大文件不应下载任何数据"
+            );
+        }
+        engine
+            .rename_task(hash.clone(), "只下说明文件".to_string())
+            .unwrap();
+        let snapshot = wait_for(&engine, 5, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.name == "只下说明文件")
+        });
+        let renamed = snapshot.iter().find(|t| t.info_hash == hash).unwrap();
+        assert_eq!(renamed.name, "只下说明文件");
+        assert_eq!(
+            fs::read(content.join("sub").join("notes.txt")).unwrap(),
+            seed.small,
+            "重命名不应改动磁盘文件"
+        );
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
+    fn diagnostics_export_omits_private_network_settings() {
+        let dir = TestDir::new("diagnostics");
+        let mut settings = test_settings(&dir.path);
+        settings.proxy_mode = crate::settings::ProxyMode::Manual;
+        settings.proxy_url = "http://secret-proxy.local:7890".to_string();
+        settings.custom_cookie = "SESSION=supersecret-cookie".to_string();
+        settings.custom_referer = "https://private.example/ref".to_string();
+        settings.custom_user_agent = "SecretAgent/9.9".to_string();
+        let engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let path = engine.export_diagnostics().unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(text.contains("BT Wind 诊断报告"));
+        assert!(text.contains("并发上限"));
+        for secret in [
+            "secret-proxy.local",
+            "supersecret-cookie",
+            "private.example",
+            "SecretAgent",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "诊断日志不应包含隐私内容：{secret}"
+            );
+        }
+    }
+
+    #[test]
+    fn traffic_csv_export_and_clear_reset_snapshot() {
+        let dir = TestDir::new("traffic-csv");
+        let payload = http_test_payload(32 * 1024);
+        let server = TestHttpServer::start(payload.clone(), "traffic-csv.bin", false);
+        let engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        engine.add_http(server.url(), engine.download_dir(), false);
+        wait_for(&engine, 15, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.kind == TaskKind::Http && t.status.is_completed())
+        });
+        let snapshot = engine.traffic_snapshot();
+        assert_eq!(snapshot.total.downloaded_bytes, payload.len() as u64);
+        let csv_path = dir.path.join("traffic-export.csv");
+        engine.export_traffic_csv(&csv_path).unwrap();
+        let csv = fs::read_to_string(&csv_path).unwrap();
+        assert!(csv.contains("date,downloaded_bytes,uploaded_bytes"), "CSV 应包含表头：{csv}");
+        assert!(csv.contains(&payload.len().to_string()), "CSV 应包含当日下载字节数");
+        engine.clear_traffic();
+        let cleared = engine.traffic_snapshot();
+        assert_eq!(cleared.total.downloaded_bytes, 0);
+        assert!(cleared.days.is_empty());
+        let reloaded = TrafficStore::load(&dir.path.join("data")).snapshot();
+        assert!(reloaded.days.is_empty(), "清空统计应立即写入磁盘");
     }
 }

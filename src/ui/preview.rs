@@ -11,7 +11,7 @@ use bt_wind::{
 };
 
 use super::app::{BtWindApp, Page, ToastKind};
-use super::dialogs::AddDialog;
+use super::dialogs::{AddDialog, AddTab};
 use super::traffic::TrafficRange;
 
 fn fake_hash(seed: u8) -> String {
@@ -61,6 +61,8 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
         migrating: false,
         verify: VerifyState::NotChecked,
         update,
+        queued: false,
+        speed_limit_kib: 0,
     }
 }
 
@@ -262,6 +264,8 @@ fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
         migrating: false,
         verify: VerifyState::NotChecked,
         update: UpdateState::Idle,
+        queued: false,
+        speed_limit_kib: 0,
     };
 
     let downloading_name = "RustRover-2026.3-linux-x64.tar.gz";
@@ -299,6 +303,8 @@ fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
         migrating: false,
         verify: VerifyState::NotChecked,
         update: UpdateState::NotSupported,
+        queued: false,
+        speed_limit_kib: 0,
     };
 
     vec![completed, downloading]
@@ -382,6 +388,13 @@ fn fake_traffic() -> TrafficSnapshot {
         total,
         days,
         months,
+        http: TrafficTotals { downloaded_bytes: 18_640_000_000, uploaded_bytes: 0 },
+        bt: TrafficTotals { downloaded_bytes: 12_450_000_000, uploaded_bytes: 4_620_000_000 },
+        top_tasks: vec![
+            bt_wind::TaskTraffic { name: "Ubuntu 26.04 LTS Desktop amd64.iso".into(), totals: TrafficTotals { downloaded_bytes: 8_912_000_000, uploaded_bytes: 2_411_000_000 } },
+            bt_wind::TaskTraffic { name: "RustRover 2026.3 完整开发工具包".into(), totals: TrafficTotals { downloaded_bytes: 6_320_000_000, uploaded_bytes: 1_640_000_000 } },
+            bt_wind::TaskTraffic { name: "rust-1.99.0-x86_64-pc-windows-msvc.exe".into(), totals: TrafficTotals { downloaded_bytes: 312_000_000, uploaded_bytes: 0 } },
+        ],
     }
 }
 
@@ -548,6 +561,99 @@ impl BtWindApp {
             "exit_confirm" => {
                 self.tasks = fake_tasks(&download_dir);
                 self.exit_confirm = true;
+            }
+            "settings_advanced" => {
+                self.navigate_to(Page::Settings);
+                self.preview_settings_scroll = 610.0;
+            }
+            "settings_advanced2" => {
+                self.navigate_to(Page::Settings);
+                self.preview_settings_scroll = 1080.0;
+            }
+            "add_torrent_files" => {
+                self.open_add_dialog(None);
+                if let Some(dialog) = self.add_dialog.as_mut() {
+                    dialog.tab = AddTab::Torrent;
+                    dialog.torrent_name = Some("RustRover-2026.3.torrent".to_string());
+                    dialog.torrent_bytes = Some(Vec::new());
+                    dialog.torrent_files = vec![
+                        (0, "RustRover-2026.3/bin/rustrover64.exe".to_string(), 920_000_000),
+                        (1, "RustRover-2026.3/bin/rustrover.aab".to_string(), 860_000_000),
+                        (2, "RustRover-2026.3/plugins/java-tools.jar".to_string(), 240_000_000),
+                        (3, "RustRover-2026.3/lib/app.jar".to_string(), 512_000_000),
+                        (4, "RustRover-2026.3/help/index.html".to_string(), 42_000_000),
+                        (5, "RustRover-2026.3/build.txt".to_string(), 28_000_000),
+                    ];
+                    dialog.selected_files = [0usize, 1, 2, 3, 4, 5].into_iter().collect();
+                }
+            }
+            "queue" => {
+                let mut tasks = fake_tasks(&download_dir);
+                for t in tasks.iter_mut() {
+                    t.queued = false;
+                }
+                if let Some(queued) = tasks.iter_mut().find(|t| t.name.contains("DeepSeek")) {
+                    queued.status = TaskStatus::Paused;
+                    queued.queued = true;
+                    queued.download_bps = 0;
+                    queued.upload_bps = 0;
+                }
+                if let Some(iso) = tasks.iter_mut().find(|t| t.name.contains("Ubuntu")) {
+                    iso.speed_limit_kib = 512;
+                }
+                self.tasks = tasks;
+                self.selected_hash = None;
+            }
+            "batch" => {
+                let tasks = fake_tasks(&download_dir);
+                self.multi_selected = tasks
+                    .iter()
+                    .take(3)
+                    .map(|t| t.info_hash.clone())
+                    .collect();
+                self.multi_select_mode = true;
+                self.tasks = tasks;
+                self.selected_hash = None;
+            }
+            "rename" => {
+                let tasks = fake_tasks(&download_dir);
+                self.selected_hash = Some(tasks[1].info_hash.clone());
+                self.tasks = tasks;
+                self.rename_dialog = Some(super::dialogs::RenameDialog {
+                    hash: self.selected_hash.clone().unwrap_or_default(),
+                    name: "RustRover 2026.3 完整开发工具包".to_string(),
+                    input: "RustRover 2026.3 完整开发工具包".to_string(),
+                    error: None,
+                });
+            }
+            "speed" => {
+                let tasks = fake_tasks(&download_dir);
+                self.selected_hash = Some(tasks[1].info_hash.clone());
+                self.tasks = tasks;
+                self.speed_dialog = Some(super::dialogs::SpeedDialog {
+                    hash: self.selected_hash.clone().unwrap_or_default(),
+                    name: "RustRover 2026.3 完整开发工具包".to_string(),
+                    input: "512".to_string(),
+                    error: None,
+                });
+            }
+            "dark" => {
+                self.tasks = fake_tasks(&download_dir);
+                self.dark_mode = true;
+                self.pending_theme = Some(true);
+            }
+            "dark_traffic" => {
+                self.page = Page::Traffic;
+                self.traffic_snapshot = fake_traffic();
+                self.traffic_range = TrafficRange::Day;
+                self.dark_mode = true;
+                self.pending_theme = Some(true);
+            }
+            "dark_settings" => {
+                self.navigate_to(Page::Settings);
+                self.preview_settings_scroll = 610.0;
+                self.dark_mode = true;
+                self.pending_theme = Some(true);
             }
             _ => {}
         }

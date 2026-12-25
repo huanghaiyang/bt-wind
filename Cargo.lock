@@ -414,6 +414,7 @@ dependencies = [
  "futures-util",
  "librqbit",
  "percent-encoding",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "serde",

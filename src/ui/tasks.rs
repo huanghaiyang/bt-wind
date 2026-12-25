@@ -31,55 +31,55 @@ pub(crate) fn status_style(status: &TaskStatus) -> StatusStyle {
     match status {
         TaskStatus::FetchingMetadata => StatusStyle {
             label: "获取信息",
-            fg: theme::PURPLE,
-            bg: theme::PURPLE_SOFT,
-            accent: theme::PURPLE,
-            soft: theme::PURPLE_SOFT,
+            fg: theme::PURPLE(),
+            bg: theme::PURPLE_SOFT(),
+            accent: theme::PURPLE(),
+            soft: theme::PURPLE_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         },
         TaskStatus::Checking => StatusStyle {
             label: "校验中",
-            fg: theme::AMBER_TEXT,
-            bg: theme::AMBER_SOFT,
-            accent: theme::AMBER,
-            soft: theme::AMBER_SOFT,
+            fg: theme::AMBER_TEXT(),
+            bg: theme::AMBER_SOFT(),
+            accent: theme::AMBER(),
+            soft: theme::AMBER_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         },
         TaskStatus::Downloading => StatusStyle {
             label: "下载中",
-            fg: theme::PRIMARY_TEXT,
-            bg: theme::PRIMARY_SOFT,
-            accent: theme::PRIMARY,
-            soft: theme::PRIMARY_SOFT,
+            fg: theme::PRIMARY_TEXT(),
+            bg: theme::PRIMARY_SOFT(),
+            accent: theme::PRIMARY(),
+            soft: theme::PRIMARY_SOFT(),
             icon: Icon::Download,
             spinner: false,
         },
         TaskStatus::Completed => StatusStyle {
             label: "已完成",
-            fg: Color32::from_rgb(11, 132, 102),
-            bg: theme::TEAL_SOFT,
-            accent: theme::TEAL,
-            soft: theme::TEAL_SOFT,
+            fg: theme::SUCCESS_TEXT(),
+            bg: theme::TEAL_SOFT(),
+            accent: theme::TEAL(),
+            soft: theme::TEAL_SOFT(),
             icon: Icon::CheckCircle,
             spinner: false,
         },
         TaskStatus::Paused => StatusStyle {
             label: "已暂停",
-            fg: Color32::from_rgb(90, 104, 127),
-            bg: theme::SLATE_SOFT,
-            accent: Color32::from_rgb(126, 142, 166),
-            soft: theme::SLATE_SOFT,
+            fg: theme::PAUSED_TEXT(),
+            bg: theme::SLATE_SOFT(),
+            accent: theme::PAUSED_ACCENT(),
+            soft: theme::SLATE_SOFT(),
             icon: Icon::Pause,
             spinner: false,
         },
         TaskStatus::Error(_) => StatusStyle {
             label: "出错",
-            fg: theme::RED,
-            bg: theme::RED_SOFT,
-            accent: theme::RED,
-            soft: theme::RED_SOFT,
+            fg: theme::RED(),
+            bg: theme::RED_SOFT(),
+            accent: theme::RED(),
+            soft: theme::RED_SOFT(),
             icon: Icon::Alert,
             spinner: false,
         },
@@ -87,13 +87,24 @@ pub(crate) fn status_style(status: &TaskStatus) -> StatusStyle {
 }
 
 pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
+    if task.queued && task.status.is_paused() {
+        return StatusStyle {
+            label: "排队中",
+            fg: theme::PRIMARY_TEXT(),
+            bg: theme::PRIMARY_SOFT(),
+            accent: theme::PRIMARY(),
+            soft: theme::PRIMARY_SOFT(),
+            icon: Icon::Loader,
+            spinner: false,
+        };
+    }
     if task.migrating {
         return StatusStyle {
             label: "迁移中",
-            fg: theme::PURPLE,
-            bg: theme::PURPLE_SOFT,
-            accent: theme::PURPLE,
-            soft: theme::PURPLE_SOFT,
+            fg: theme::PURPLE(),
+            bg: theme::PURPLE_SOFT(),
+            accent: theme::PURPLE(),
+            soft: theme::PURPLE_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         };
@@ -101,10 +112,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.is_verifying() {
         return StatusStyle {
             label: "校验中",
-            fg: theme::AMBER_TEXT,
-            bg: theme::AMBER_SOFT,
-            accent: theme::AMBER,
-            soft: theme::AMBER_SOFT,
+            fg: theme::AMBER_TEXT(),
+            bg: theme::AMBER_SOFT(),
+            accent: theme::AMBER(),
+            soft: theme::AMBER_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         };
@@ -112,10 +123,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.is_updating() {
         return StatusStyle {
             label: "更新中",
-            fg: theme::PRIMARY_TEXT,
-            bg: theme::PRIMARY_SOFT,
-            accent: theme::PRIMARY,
-            soft: theme::PRIMARY_SOFT,
+            fg: theme::PRIMARY_TEXT(),
+            bg: theme::PRIMARY_SOFT(),
+            accent: theme::PRIMARY(),
+            soft: theme::PRIMARY_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         };
@@ -123,10 +134,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.is_checking_update() {
         return StatusStyle {
             label: "检查中",
-            fg: theme::AMBER_TEXT,
-            bg: theme::AMBER_SOFT,
-            accent: theme::AMBER,
-            soft: theme::AMBER_SOFT,
+            fg: theme::AMBER_TEXT(),
+            bg: theme::AMBER_SOFT(),
+            accent: theme::AMBER(),
+            soft: theme::AMBER_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         };
@@ -134,10 +145,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.verify.is_repairing() && task.status.is_active() {
         return StatusStyle {
             label: "修复中",
-            fg: theme::PRIMARY_TEXT,
-            bg: theme::PRIMARY_SOFT,
-            accent: theme::PRIMARY,
-            soft: theme::PRIMARY_SOFT,
+            fg: theme::PRIMARY_TEXT(),
+            bg: theme::PRIMARY_SOFT(),
+            accent: theme::PRIMARY(),
+            soft: theme::PRIMARY_SOFT(),
             icon: Icon::Loader,
             spinner: true,
         };
@@ -145,10 +156,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.status.is_completed() && task.verify.is_failed() {
         return StatusStyle {
             label: "校验失败",
-            fg: theme::RED,
-            bg: theme::RED_SOFT,
-            accent: theme::RED,
-            soft: theme::RED_SOFT,
+            fg: theme::RED(),
+            bg: theme::RED_SOFT(),
+            accent: theme::RED(),
+            soft: theme::RED_SOFT(),
             icon: Icon::Alert,
             spinner: false,
         };
@@ -156,10 +167,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.status.is_completed() && task.update.is_pending_replace() {
         return StatusStyle {
             label: "待替换",
-            fg: theme::AMBER_TEXT,
-            bg: theme::AMBER_SOFT,
-            accent: theme::AMBER,
-            soft: theme::AMBER_SOFT,
+            fg: theme::AMBER_TEXT(),
+            bg: theme::AMBER_SOFT(),
+            accent: theme::AMBER(),
+            soft: theme::AMBER_SOFT(),
             icon: Icon::Alert,
             spinner: false,
         };
@@ -167,10 +178,10 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
     if task.status.is_completed() && matches!(task.update, UpdateState::Available { .. }) {
         return StatusStyle {
             label: "有新版本",
-            fg: theme::PRIMARY_TEXT,
-            bg: theme::PRIMARY_SOFT,
-            accent: theme::PRIMARY,
-            soft: theme::PRIMARY_SOFT,
+            fg: theme::PRIMARY_TEXT(),
+            bg: theme::PRIMARY_SOFT(),
+            accent: theme::PRIMARY(),
+            soft: theme::PRIMARY_SOFT(),
             icon: Icon::Download,
             spinner: false,
         };
@@ -242,8 +253,9 @@ impl BtWindApp {
 
         // 任务列表标题行
         let filtered = self.filtered_tasks();
-        let title_rect = Rect::from_min_size(pos2(content.left(), y), vec2(width, 24.0));
+        let title_rect = Rect::from_min_size(pos2(content.left(), y), vec2(width, 26.0));
         paint_list_title(ui, title_rect, &self.search, filtered.len(), self.page);
+        self.show_list_toolbar(ui, title_rect);
         y = title_rect.bottom() + 8.0;
 
         // 任务列表主体
@@ -263,8 +275,8 @@ impl BtWindApp {
 
     fn show_quick_add(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter();
-        painter.rect_filled(rect, 16, theme::SURFACE);
-        painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+        painter.rect_filled(rect, 16, theme::SURFACE());
+        painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER()), StrokeKind::Inside);
 
         let inner = rect.shrink2(vec2(14.0, 13.0));
         let row_rect = Rect::from_min_size(inner.min, vec2(inner.width(), 44.0));
@@ -287,21 +299,21 @@ impl BtWindApp {
                 ui.spacing_mut().item_spacing.x = 10.0;
 
                 let (tile, _) = ui.allocate_exact_size(vec2(42.0, 42.0), Sense::hover());
-                ui.painter().rect_filled(tile, 12, theme::PRIMARY_SOFT);
+                ui.painter().rect_filled(tile, 12, theme::PRIMARY_SOFT());
                 icons::paint(
                     ui.painter(),
                     Rect::from_center_size(tile.center(), vec2(20.0, 20.0)),
                     Icon::Link,
-                    theme::PRIMARY,
+                    theme::PRIMARY(),
                     1.9,
                 );
 
                 let buttons_w = if show_open_button { 102.0 + 106.0 + 12.0 } else { 102.0 };
                 let input_w = (ui.available_width() - buttons_w - 16.0).max(120.0);
                 let frame = Frame::new()
-                    .fill(theme::SURFACE_ALT)
+                    .fill(theme::SURFACE_ALT())
                     .corner_radius(10)
-                    .stroke(Stroke::new(1.0, theme::BORDER))
+                    .stroke(Stroke::new(1.0, theme::BORDER()))
                     .inner_margin(Margin::symmetric(12, 7));
 
                 let response = frame
@@ -316,17 +328,17 @@ impl BtWindApp {
                                 .hint_text(theme::text(
                                     "粘贴下载直链、磁力链接或 40 位特征码，按回车开始",
                                     13.5,
-                                    theme::TEXT_MUTED,
+                                    theme::TEXT_MUTED(),
                                 ))
                                 .font(theme::font(13.5))
-                                .text_color(theme::TEXT),
+                                .text_color(theme::TEXT()),
                         )
                     });
                 if response.inner.has_focus() {
                     ui.painter().rect_stroke(
                         response.response.rect,
                         10,
-                        Stroke::new(1.5, theme::PRIMARY),
+                        Stroke::new(1.5, theme::PRIMARY()),
                         StrokeKind::Inside,
                     );
                 }
@@ -418,9 +430,9 @@ impl BtWindApp {
                 pill_rect,
                 8,
                 if pill_hovered {
-                    theme::PRIMARY_SOFT
+                    theme::PRIMARY_SOFT()
                 } else {
-                    theme::SURFACE_ALT
+                    theme::SURFACE_ALT()
                 },
             );
             painter.rect_stroke(
@@ -429,9 +441,9 @@ impl BtWindApp {
                 Stroke::new(
                     1.0,
                     if pill_hovered {
-                        theme::BORDER_STRONG
+                        theme::BORDER_STRONG()
                     } else {
-                        theme::BORDER
+                        theme::BORDER()
                     },
                 ),
                 StrokeKind::Inside,
@@ -441,7 +453,7 @@ impl BtWindApp {
                 pos2(pill_rect.left() + 17.0, pill_rect.center().y),
                 vec2(14.0, 14.0),
             );
-            icons::paint(painter, icon_rect, Icon::Folder, theme::TEXT_SUB, 1.6);
+            icons::paint(painter, icon_rect, Icon::Folder, theme::TEXT_SUB(), 1.6);
 
             let mut x = pill_rect.left() + 29.0;
             painter.text(
@@ -449,7 +461,7 @@ impl BtWindApp {
                 Align2::LEFT_CENTER,
                 "保存到",
                 theme::font(12.0),
-                theme::TEXT_MUTED,
+                theme::TEXT_MUTED(),
             );
             x += widgets::measure_text(painter, "保存到", theme::font(12.0)) + 8.0;
 
@@ -458,9 +470,9 @@ impl BtWindApp {
             let badge_w = widgets::measure_text(painter, badge_label, badge_font.clone()) + 12.0;
             let badge_rect = Rect::from_min_size(pos2(x, pill_rect.center().y - 9.0), vec2(badge_w, 18.0));
             let (badge_bg, badge_fg) = if is_custom {
-                (theme::AMBER_SOFT, theme::AMBER_TEXT)
+                (theme::AMBER_SOFT(), theme::AMBER_TEXT())
             } else {
-                (theme::PRIMARY_SOFT, theme::PRIMARY_TEXT)
+                (theme::PRIMARY_SOFT(), theme::PRIMARY_TEXT())
             };
             painter.rect_filled(badge_rect, 5, badge_bg);
             painter.text(
@@ -485,7 +497,7 @@ impl BtWindApp {
                 Align2::LEFT_CENTER,
                 path_text,
                 path_font,
-                theme::TEXT,
+                theme::TEXT(),
             );
         }
 
@@ -547,32 +559,32 @@ impl BtWindApp {
                 format_speed(self.total_download_bps()),
                 "全局实时下载速度",
                 Icon::Download,
-                theme::PRIMARY,
-                theme::PRIMARY_SOFT,
+                theme::PRIMARY(),
+                theme::PRIMARY_SOFT(),
             ),
             (
                 "上传速度",
                 format_speed(self.total_upload_bps()),
                 "正在共享给其他节点",
                 Icon::Upload,
-                theme::TEAL,
-                theme::TEAL_SOFT,
+                theme::TEAL(),
+                theme::TEAL_SOFT(),
             ),
             (
                 "进行中",
                 format!("{} 个", self.active_count()),
                 "下载与校验中的任务",
                 Icon::Refresh,
-                theme::AMBER_TEXT,
-                theme::AMBER_SOFT,
+                theme::AMBER_TEXT(),
+                theme::AMBER_SOFT(),
             ),
             (
                 "已完成",
                 format!("{} 个", self.completed_count()),
                 "已保存到本地的任务",
                 Icon::CheckCircle,
-                theme::PURPLE,
-                theme::PURPLE_SOFT,
+                theme::PURPLE(),
+                theme::PURPLE_SOFT(),
             ),
         ];
 
@@ -583,8 +595,8 @@ impl BtWindApp {
             let x = rect.left() + col as f32 * (card_w + gap);
             let y = rect.top() + row as f32 * (card_h + gap);
             let card = Rect::from_min_size(pos2(x, y), vec2(card_w, card_h));
-            painter.rect_filled(card, 14, theme::SURFACE);
-            painter.rect_stroke(card, 14, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+            painter.rect_filled(card, 14, theme::SURFACE());
+            painter.rect_stroke(card, 14, Stroke::new(1.0, theme::BORDER()), StrokeKind::Inside);
 
             let tile = Rect::from_min_size(pos2(card.left() + 13.0, card.center().y - 19.0), vec2(38.0, 38.0));
             painter.rect_filled(tile, 11, *soft);
@@ -603,14 +615,14 @@ impl BtWindApp {
                 Align2::LEFT_CENTER,
                 widgets::elide(painter, label, theme::font(12.0), text_w),
                 theme::font(12.0),
-                theme::TEXT_SUB,
+                theme::TEXT_SUB(),
             );
             painter.text(
                 pos2(text_x, card.top() + 41.0),
                 Align2::LEFT_CENTER,
                 widgets::elide(painter, value, theme::bold_font(20.0), text_w),
                 theme::bold_font(20.0),
-                theme::TEXT,
+                theme::TEXT(),
             );
             let sub_y = if card_h >= 82.0 { card.top() + 64.0 } else { card.top() + 62.0 };
             painter.text(
@@ -618,10 +630,142 @@ impl BtWindApp {
                 Align2::LEFT_CENTER,
                 widgets::elide(painter, sub, theme::font(11.0), text_w),
                 theme::font(11.0),
-                theme::TEXT_MUTED,
+                theme::TEXT_MUTED(),
             );
         }
         total_h
+    }
+
+    fn show_list_toolbar(&mut self, ui: &mut Ui, rect: Rect) {
+        let batch_w = 88.0;
+        let action_w = 78.0;
+        let gap = 6.0;
+        let h = 26.0;
+        let y = rect.center().y - h * 0.5;
+        let resume_rect =
+            Rect::from_min_size(pos2(rect.right() - action_w, y), vec2(action_w, h));
+        let pause_rect = Rect::from_min_size(
+            pos2(resume_rect.left() - gap - action_w, y),
+            vec2(action_w, h),
+        );
+        let batch_rect = Rect::from_min_size(
+            pos2(pause_rect.left() - gap - batch_w, y),
+            vec2(batch_w, h),
+        );
+
+        let has_running = self
+            .tasks
+            .iter()
+            .any(|t| !t.finished && t.status.is_active() && !t.is_operating());
+        let has_paused = self.tasks.iter().any(|t| {
+            !t.finished && !t.is_operating() && matches!(t.status, TaskStatus::Paused | TaskStatus::Error(_))
+        });
+        let has_tasks = !self.tasks.is_empty();
+
+        let pause_resp = widgets::button_at(
+            ui,
+            pause_rect,
+            ui.scope_id().with("toolbar_pause_all"),
+            "全部暂停",
+            None,
+            ButtonKind::Soft,
+            has_running,
+        )
+        .on_hover_text("暂停所有进行中的任务；排队中的任务也会一并暂停");
+        if pause_resp.clicked() && has_running {
+            self.engine.pause_all();
+            self.force_refresh = true;
+            self.toast("已暂停全部进行中的任务", ToastKind::Info);
+        }
+        let resume_resp = widgets::button_at(
+            ui,
+            resume_rect,
+            ui.scope_id().with("toolbar_resume_all"),
+            "全部继续",
+            None,
+            ButtonKind::Soft,
+            has_paused,
+        )
+        .on_hover_text("继续所有已暂停的任务，超出并发上限的任务会自动排队");
+        if resume_resp.clicked() && has_paused {
+            self.engine.resume_all();
+            self.force_refresh = true;
+            self.toast("已继续全部已暂停的任务", ToastKind::Info);
+        }
+        let batch_label = if self.multi_select_mode {
+            "退出批量"
+        } else {
+            "批量管理"
+        };
+        if widgets::button_at(
+            ui,
+            batch_rect,
+            ui.scope_id().with("toolbar_batch_toggle"),
+            batch_label,
+            None,
+            if self.multi_select_mode {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+            has_tasks,
+        )
+        .on_hover_text("进入后可多选任务，批量暂停、继续或删除")
+        .clicked()
+            && has_tasks
+        {
+            self.multi_select_mode = !self.multi_select_mode;
+            if !self.multi_select_mode {
+                self.multi_selected.clear();
+            }
+        }
+    }
+
+    pub(crate) fn ordered_tasks(&self) -> Vec<TaskView> {
+        let mut tasks = self.tasks.clone();
+        let order = &self.task_order;
+        tasks.sort_by(|a, b| {
+            let pa = order.iter().position(|h| h == &a.info_hash);
+            let pb = order.iter().position(|h| h == &b.info_hash);
+            match (pa, pb) {
+                (Some(ia), Some(ib)) => ia.cmp(&ib),
+                (Some(_), None) => std::cmp::Ordering::Greater,
+                (None, Some(_)) => std::cmp::Ordering::Less,
+                (None, None) => b.id.cmp(&a.id),
+            }
+        });
+        tasks
+    }
+
+    fn finish_drag_reorder(&mut self, target_hash: Option<&str>) {
+        let Some(source) = self.dragging_task.take() else {
+            return;
+        };
+        self.drag_target = None;
+        let Some(target) = target_hash else {
+            return;
+        };
+        if source == target {
+            return;
+        }
+        let mut hashes: Vec<String> = self
+            .ordered_tasks()
+            .into_iter()
+            .map(|t| t.info_hash)
+            .collect();
+        let Some(source_pos) = hashes.iter().position(|h| h == &source) else {
+            return;
+        };
+        hashes.remove(source_pos);
+        if let Some(target_pos) = hashes.iter().position(|h| h == target) {
+            hashes.insert(target_pos, source);
+        } else {
+            hashes.push(source);
+        }
+        self.engine.set_task_order(hashes.clone());
+        self.task_order = hashes;
+        self.force_refresh = true;
+        self.toast("已调整任务顺序", ToastKind::Info);
     }
 
     fn show_task_list(&mut self, ui: &mut Ui, rect: Rect, tasks: Vec<TaskView>) {
@@ -634,53 +778,191 @@ impl BtWindApp {
             return;
         }
 
-        egui::ScrollArea::vertical()
-            .id_salt("task_scroll")
-            .max_height(rect.height())
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
-                for task in &tasks {
-                    self.show_task_card(ui, task);
+        let mut list_rect = rect;
+        if self.multi_select_mode || !self.multi_selected.is_empty() {
+            let bar = Rect::from_min_size(rect.min, vec2(rect.width(), 38.0));
+            let painter = ui.painter();
+            painter.rect_filled(bar, 10, theme::PRIMARY_SOFT());
+            painter.rect_stroke(bar, 10, Stroke::new(1.0, theme::BORDER_STRONG()), StrokeKind::Inside);
+            let count = self.multi_selected.len();
+            painter.text(
+                pos2(bar.left() + 14.0, bar.center().y),
+                Align2::LEFT_CENTER,
+                if count == 0 {
+                    "批量管理：点击任务卡片勾选".to_string()
+                } else {
+                    format!("已选择 {count} 个任务")
+                },
+                theme::bold_font(12.5),
+                theme::PRIMARY_TEXT(),
+            );
+            let btn_h = 28.0;
+            let by = bar.center().y - btn_h * 0.5;
+            let mut bx = bar.right() - 8.0;
+            let specs: [(&str, f32, bool); 5] = [
+                ("取消", 58.0, true),
+                ("删除", 58.0, count > 0),
+                ("继续", 58.0, count > 0),
+                ("暂停", 58.0, count > 0),
+                ("全选", 58.0, !tasks.is_empty()),
+            ];
+            let mut clicked: Vec<&str> = Vec::new();
+            for (label, w, enabled) in specs {
+                let r = Rect::from_min_size(pos2(bx - w, by), vec2(w, btn_h));
+                bx -= w + 6.0;
+                let kind = if label == "删除" {
+                    ButtonKind::DangerGhost
+                } else if label == "全选" || label == "取消" {
+                    ButtonKind::Secondary
+                } else {
+                    ButtonKind::Soft
+                };
+                let resp = widgets::button_at(
+                    ui,
+                    r,
+                    ui.scope_id().with(("batch_action", label)),
+                    label,
+                    None,
+                    kind,
+                    enabled,
+                );
+                if resp.clicked() && enabled {
+                    clicked.push(label);
                 }
-                ui.add_space(8.0);
-            });
+            }
+            for label in clicked {
+                match label {
+                    "取消" => {
+                        self.multi_select_mode = false;
+                        self.multi_selected.clear();
+                    }
+                    "全选" => {
+                        self.multi_selected =
+                            tasks.iter().map(|t| t.info_hash.clone()).collect();
+                    }
+                    "暂停" => {
+                        let hashes: Vec<String> = self.multi_selected.iter().cloned().collect();
+                        for hash in hashes {
+                            self.engine.pause_task(hash);
+                        }
+                        self.force_refresh = true;
+                        self.toast("已暂停所选任务", ToastKind::Info);
+                    }
+                    "继续" => {
+                        let hashes: Vec<String> = self.multi_selected.iter().cloned().collect();
+                        for hash in hashes {
+                            let queued = self
+                                .tasks
+                                .iter()
+                                .find(|t| t.info_hash == hash)
+                                .is_some_and(|t| t.queued);
+                            if queued {
+                                self.engine.promote_task(hash);
+                            } else {
+                                self.engine.resume_task(hash);
+                            }
+                        }
+                        self.force_refresh = true;
+                        self.toast("已继续所选任务", ToastKind::Info);
+                    }
+                    "删除" => {
+                        self.batch_delete_confirm = true;
+                    }
+                    _ => {}
+                }
+            }
+            list_rect = Rect::from_min_max(pos2(rect.left(), bar.bottom() + 10.0), rect.max);
+        }
+
+        let dragging = self.dragging_task.clone();
+        ui.scope_builder(
+            UiBuilder::new()
+                .id_salt("task_scroll_scope")
+                .max_rect(list_rect)
+                .layout(Layout::top_down(Align::Min)),
+            |ui| {
+                ui.set_width(list_rect.width());
+                egui::ScrollArea::vertical()
+                    .id_salt("task_scroll")
+                    .max_height(list_rect.height())
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.spacing_mut().item_spacing = vec2(0.0, 10.0);
+                        for task in &tasks {
+                            let is_drag_source =
+                                dragging.as_deref() == Some(task.info_hash.as_str());
+                            let is_drop_target =
+                                self.drag_target.as_deref() == Some(task.info_hash.as_str());
+                            self.show_task_card(ui, task, is_drag_source, is_drop_target);
+                        }
+                        ui.add_space(8.0);
+                    });
+            },
+        );
     }
 
-    fn show_task_card(&mut self, ui: &mut Ui, task: &TaskView) {
+    fn show_task_card(&mut self, ui: &mut Ui, task: &TaskView, is_drag_source: bool, is_drop_target: bool) {
         let width = ui.available_width();
         let (card, _) = ui.allocate_exact_size(vec2(width, TASK_CARD_H), Sense::hover());
         let card_id = ui.scope_id().with(("task_card", task.info_hash.as_str()));
         let row_response = ui
-            .interact(card, card_id, Sense::click())
+            .interact(card, card_id, Sense::click_and_drag())
             .on_hover_cursor(CursorIcon::PointingHand);
-        let selected = self.selected_hash.as_deref() == Some(task.info_hash.as_str());
+        let checked = self.multi_selected.contains(task.info_hash.as_str());
+        let selected = self.selected_hash.as_deref() == Some(task.info_hash.as_str())
+            || (self.multi_select_mode && checked);
         let hovered = row_response.hovered();
         let style = task_status_style(task);
 
+        // 拖拽排序：按住卡片上下拖动，松开后把源任务插到目标位置之前。
+        if self.dragging_task.is_some() {
+            let pointer_down = ui.input(|i| i.pointer.primary_down());
+            if !pointer_down {
+                let target = self.drag_target.clone().or_else(|| {
+                    row_response
+                        .hovered()
+                        .then(|| task.info_hash.clone())
+                });
+                self.finish_drag_reorder(target.as_deref());
+            } else if hovered
+                && self.dragging_task.as_deref() != Some(task.info_hash.as_str())
+            {
+                self.drag_target = Some(task.info_hash.clone());
+            }
+        }
+        if row_response.drag_started() && !self.multi_select_mode {
+            self.dragging_task = Some(task.info_hash.clone());
+            self.drag_target = None;
+        }
+
         let painter = ui.painter();
         let bg = if selected {
-            Color32::from_rgb(247, 250, 255)
+            theme::CARD_SELECTED()
         } else if hovered {
-            Color32::from_rgb(252, 253, 255)
+            theme::CARD_HOVER()
         } else {
-            theme::SURFACE
+            theme::SURFACE()
         };
         let border = if selected {
-            theme::PRIMARY
+            theme::PRIMARY()
+        } else if is_drop_target {
+            theme::TEAL()
         } else if hovered {
-            theme::BORDER_STRONG
+            theme::BORDER_STRONG()
         } else {
-            theme::BORDER
+            theme::BORDER()
         };
         painter.rect_filled(card, 14, bg);
         painter.rect_stroke(
             card,
             14,
-            Stroke::new(if selected { 1.5 } else { 1.0 }, border),
+            Stroke::new(if selected || is_drop_target { 1.5 } else { 1.0 }, border),
             StrokeKind::Inside,
         );
+        if is_drag_source {
+            painter.rect_filled(card, 14, Color32::from_rgba_unmultiplied(43, 110, 255, 18));
+        }
 
         // 左侧图标
         let tile = Rect::from_min_size(pos2(card.left() + 16.0, card.center().y - 25.0), vec2(50.0, 50.0));
@@ -736,6 +1018,28 @@ impl BtWindApp {
         let dense_completed = task.status.is_completed() && !show_progress;
         let title_y = card.top() + if dense_completed { 22.0 } else { 17.0 };
 
+        // 批量模式：卡片左上角展示勾选标记。
+        let painter = ui.painter();
+        if self.multi_select_mode {
+            let center = pos2(tile.right() - 4.0, tile.top() + 4.0);
+            painter.circle_filled(center, 10.0, if checked { theme::PRIMARY() } else { theme::SURFACE() });
+            painter.circle_stroke(
+                center,
+                10.0,
+                Stroke::new(1.5, if checked { theme::PRIMARY() } else { theme::BORDER_STRONG() }),
+            );
+            if checked {
+                painter.line_segment(
+                    [center + vec2(-4.6, 0.4), center + vec2(-1.4, 3.6)],
+                    Stroke::new(1.9, Color32::WHITE),
+                );
+                painter.line_segment(
+                    [center + vec2(-1.4, 3.6), center + vec2(4.6, -3.2)],
+                    Stroke::new(1.9, Color32::WHITE),
+                );
+            }
+        }
+
         // 标题 + 状态徽标
         let badge_font = theme::bold_font(11.5);
         let badge_w = widgets::measure_text(painter, style.label, badge_font) + 20.0;
@@ -758,7 +1062,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             title,
             title_font,
-            theme::TEXT,
+            theme::TEXT(),
         );
 
         // 进度条 + 百分比：已完成任务不再绘制进度条；校验 / 更新期间继续显示进度。
@@ -791,7 +1095,7 @@ impl BtWindApp {
                     bar_rect,
                     task.progress,
                     style.accent,
-                    theme::SLATE_SOFT,
+                    theme::SLATE_SOFT(),
                     phase,
                 );
             }
@@ -824,6 +1128,9 @@ impl BtWindApp {
             if files > 0 {
                 parts.push(format!("{files} 个文件"));
             }
+            if task.speed_limit_kib > 0 {
+                parts.push(format!("限速 {} KB/s", task.speed_limit_kib));
+            }
             parts.join("  ·  ")
         } else {
             "等待获取文件列表…".to_string()
@@ -834,7 +1141,7 @@ impl BtWindApp {
             Align2::LEFT_CENTER,
             widgets::elide(painter, &meta_text, meta_font.clone(), content_w),
             meta_font,
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
 
         // 底部状态与速度行
@@ -870,19 +1177,24 @@ impl BtWindApp {
             TaskStatus::Paused => {
                 let rect = Rect::from_min_size(pos2(x, actions_y), vec2(action_size, action_size));
                 let id = ui.scope_id().with(("task_action", task.info_hash.as_str(), "resume"));
+                let tip = if task.queued { "置顶并继续" } else { "继续下载" };
                 if widgets::icon_button_at(
                     ui,
                     rect,
                     id,
                     Icon::Play,
                     IconButtonStyle::primary(),
-                    "继续下载",
+                    tip,
                     actions_enabled,
                 )
                 .clicked()
                     && actions_enabled
                 {
-                    self.engine.resume_task(task.info_hash.clone());
+                    if task.queued {
+                        self.engine.promote_task(task.info_hash.clone());
+                    } else {
+                        self.engine.resume_task(task.info_hash.clone());
+                    }
                     self.force_refresh = true;
                     action_clicked = true;
                 }
@@ -964,51 +1276,61 @@ impl BtWindApp {
             .input(|i| i.pointer.interact_pos())
             .is_some_and(|p| actions_rect.contains(p));
         if row_response.clicked() && !action_clicked && !pointer_in_actions {
-            self.selected_hash = Some(task.info_hash.clone());
+            if self.multi_select_mode {
+                if !self.multi_selected.remove(task.info_hash.as_str()) {
+                    self.multi_selected.insert(task.info_hash.clone());
+                }
+            } else {
+                self.selected_hash = Some(task.info_hash.clone());
+            }
         }
-        if row_response.double_clicked() && task.status.is_completed() && !task.is_operating() {
+        if row_response.double_clicked()
+            && !self.multi_select_mode
+            && task.status.is_completed()
+            && !task.is_operating()
+        {
             self.open_task_folder(task);
         }
     }
 
     fn show_empty_state(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 16, theme::SURFACE);
-        painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+        painter.rect_filled(rect, 16, theme::SURFACE());
+        painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER()), StrokeKind::Inside);
 
         let cx = rect.center().x;
         let cy = rect.center().y - 10.0;
 
         // 简洁的风+下载插画
         let circle_center = pos2(cx, cy - 78.0);
-        painter.circle_filled(circle_center, 58.0, Color32::from_rgb(235, 243, 255));
-        painter.circle_stroke(circle_center, 70.0, Stroke::new(1.0, Color32::from_rgb(222, 234, 252)));
-        painter.circle_stroke(circle_center, 82.0, Stroke::new(1.0, Color32::from_rgb(236, 243, 252)));
+        painter.circle_filled(circle_center, 58.0, theme::PRIMARY_SOFT());
+        painter.circle_stroke(circle_center, 70.0, Stroke::new(1.0, theme::BORDER_STRONG()));
+        painter.circle_stroke(circle_center, 82.0, Stroke::new(1.0, theme::BORDER()));
         icons::paint(
             &painter,
             Rect::from_center_size(circle_center, vec2(58.0, 58.0)),
             Icon::Wind,
-            theme::PRIMARY,
+            theme::PRIMARY(),
             2.3,
         );
         // 漂浮的小圆点
-        painter.circle_filled(pos2(circle_center.x + 66.0, circle_center.y - 40.0), 6.0, theme::TEAL);
-        painter.circle_filled(pos2(circle_center.x - 72.0, circle_center.y + 24.0), 4.5, theme::AMBER);
-        painter.circle_filled(pos2(circle_center.x + 76.0, circle_center.y + 32.0), 3.0, Color32::from_rgb(150, 188, 255));
+        painter.circle_filled(pos2(circle_center.x + 66.0, circle_center.y - 40.0), 6.0, theme::TEAL());
+        painter.circle_filled(pos2(circle_center.x - 72.0, circle_center.y + 24.0), 4.5, theme::AMBER());
+        painter.circle_filled(pos2(circle_center.x + 76.0, circle_center.y + 32.0), 3.0, theme::PRIMARY());
 
         painter.text(
             pos2(cx, cy + 8.0),
             Align2::CENTER_CENTER,
             "还没有下载任务",
             theme::bold_font(20.0),
-            theme::TEXT,
+            theme::TEXT(),
         );
         painter.text(
             pos2(cx, cy + 37.0),
             Align2::CENTER_CENTER,
             "粘贴下载直链或磁力链接，或打开 .torrent 文件，开始纯粹的下载体验",
             theme::font(13.5),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
 
         let btn_y = cy + 68.0;
@@ -1046,7 +1368,7 @@ impl BtWindApp {
             Align2::CENTER_CENTER,
             "也可以把 .torrent 文件直接拖进窗口  ·  无广告  ·  无捆绑  ·  无账号",
             theme::font(11.5),
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
         );
 
         if clicked_new {
@@ -1059,18 +1381,18 @@ impl BtWindApp {
 
     fn show_filtered_empty(&mut self, ui: &mut Ui, rect: Rect) {
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, 16, theme::SURFACE);
-        painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
+        painter.rect_filled(rect, 16, theme::SURFACE());
+        painter.rect_stroke(rect, 16, Stroke::new(1.0, theme::BORDER()), StrokeKind::Inside);
 
         let cx = rect.center().x;
         let cy = rect.center().y - 16.0;
         let tile = Rect::from_center_size(pos2(cx, cy - 38.0), vec2(56.0, 56.0));
-        painter.rect_filled(tile, 17, theme::SLATE_SOFT);
+        painter.rect_filled(tile, 17, theme::SLATE_SOFT());
         icons::paint(
             &painter,
             Rect::from_center_size(tile.center(), vec2(26.0, 26.0)),
             if self.search.trim().is_empty() { Icon::Folder } else { Icon::Search },
-            theme::TEXT_MUTED,
+            theme::TEXT_MUTED(),
             1.9,
         );
 
@@ -1088,13 +1410,13 @@ impl BtWindApp {
             }
         };
 
-        painter.text(pos2(cx, cy + 14.0), Align2::CENTER_CENTER, title, theme::bold_font(17.0), theme::TEXT);
+        painter.text(pos2(cx, cy + 14.0), Align2::CENTER_CENTER, title, theme::bold_font(17.0), theme::TEXT());
         painter.text(
             pos2(cx, cy + 40.0),
             Align2::CENTER_CENTER,
             widgets::elide(&painter, &desc, theme::font(13.0), rect.width() - 48.0),
             theme::font(13.0),
-            theme::TEXT_SUB,
+            theme::TEXT_SUB(),
         );
 
         let btn_w = 164.0;
@@ -1119,7 +1441,7 @@ impl BtWindApp {
 
 fn paint_pending_banner(ui: &Ui, rect: Rect, labels: &[String]) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 12, theme::PRIMARY_SOFT);
+    painter.rect_filled(rect, 12, theme::PRIMARY_SOFT());
     painter.rect_stroke(
         rect,
         12,
@@ -1130,7 +1452,7 @@ fn paint_pending_banner(ui: &Ui, rect: Rect, labels: &[String]) {
     icons::paint_spinner(
         painter,
         Rect::from_center_size(pos2(rect.left() + 22.0, rect.center().y), vec2(16.0, 16.0)),
-        theme::PRIMARY,
+        theme::PRIMARY(),
         Color32::from_rgb(198, 217, 255),
         2.0,
         phase,
@@ -1145,7 +1467,7 @@ fn paint_pending_banner(ui: &Ui, rect: Rect, labels: &[String]) {
         Align2::LEFT_CENTER,
         widgets::elide(painter, &text, theme::bold_font(13.0), rect.width() - 240.0),
         theme::bold_font(13.0),
-        theme::PRIMARY_TEXT,
+        theme::PRIMARY_TEXT(),
     );
     painter.text(
         pos2(rect.right() - 16.0, rect.center().y),
@@ -1161,7 +1483,7 @@ fn paint_list_title(
     rect: Rect,
     search: &str,
     filtered_count: usize,
-    page: Page,
+    _page: Page,
 ) {
     let painter = ui.painter();
     painter.text(
@@ -1169,7 +1491,7 @@ fn paint_list_title(
         Align2::LEFT_CENTER,
         "任务列表",
         theme::bold_font(15.0),
-        theme::TEXT,
+        theme::TEXT(),
     );
     let title_w = widgets::measure_text(painter, "任务列表", theme::bold_font(15.0));
     let sub = if search.trim().is_empty() {
@@ -1182,19 +1504,7 @@ fn paint_list_title(
         Align2::LEFT_CENTER,
         sub,
         theme::font(12.0),
-        theme::TEXT_MUTED,
-    );
-
-    let hint = match page {
-        Page::All => "按最新添加排序",
-        _ => "点击任务可查看详情与文件列表",
-    };
-    painter.text(
-        pos2(rect.right(), rect.center().y),
-        Align2::RIGHT_CENTER,
-        hint,
-        theme::font(11.5),
-        theme::TEXT_MUTED,
+        theme::TEXT_MUTED(),
     );
 }
 
@@ -1207,8 +1517,8 @@ fn paint_task_summary(
 ) {
     let font = theme::font(12.0);
     let bold = theme::bold_font(12.5);
-    let color_sub = theme::TEXT_SUB;
-    let color_muted = theme::TEXT_MUTED;
+    let color_sub = theme::TEXT_SUB();
+    let color_muted = theme::TEXT_MUTED();
 
     if task.migrating {
         painter.text(
@@ -1221,7 +1531,7 @@ fn paint_task_summary(
                 right - left,
             ),
             bold,
-            theme::PURPLE,
+            theme::PURPLE(),
         );
         return;
     }
@@ -1236,7 +1546,7 @@ fn paint_task_summary(
                 right - left,
             ),
             bold,
-            theme::AMBER_TEXT,
+            theme::AMBER_TEXT(),
         );
         return;
     }
@@ -1251,7 +1561,7 @@ fn paint_task_summary(
                 right - left,
             ),
             bold,
-            theme::AMBER_TEXT,
+            theme::AMBER_TEXT(),
         );
         return;
     }
@@ -1266,7 +1576,7 @@ fn paint_task_summary(
                 right - left,
             ),
             bold,
-            theme::PRIMARY_TEXT,
+            theme::PRIMARY_TEXT(),
         );
         return;
     }
@@ -1281,7 +1591,7 @@ fn paint_task_summary(
                 right - left,
             ),
             bold,
-            theme::PRIMARY_TEXT,
+            theme::PRIMARY_TEXT(),
         );
         return;
     }
@@ -1292,7 +1602,7 @@ fn paint_task_summary(
             Align2::LEFT_CENTER,
             widgets::elide(painter, &text, bold.clone(), right - left),
             bold,
-            theme::RED,
+            theme::RED(),
         );
         return;
     }
@@ -1303,7 +1613,7 @@ fn paint_task_summary(
             Align2::LEFT_CENTER,
             widgets::elide(painter, text, bold.clone(), right - left),
             bold,
-            theme::AMBER_TEXT,
+            theme::AMBER_TEXT(),
         );
         return;
     }
@@ -1314,15 +1624,26 @@ fn paint_task_summary(
             Align2::LEFT_CENTER,
             widgets::elide(painter, &text, bold.clone(), right - left),
             bold,
-            theme::PRIMARY_TEXT,
+            theme::PRIMARY_TEXT(),
         );
         return;
     }
 
+    if task.queued {
+        let text = "排队中  ·  当前并发已满，点击右侧继续按钮可置顶优先";
+        painter.text(
+            pos2(left, center_y),
+            Align2::LEFT_CENTER,
+            widgets::elide(painter, text, bold.clone(), right - left),
+            bold,
+            theme::PRIMARY_TEXT(),
+        );
+        return;
+    }
     match &task.status {
         TaskStatus::Downloading => {
             let mut x = left;
-            let down_color = if task.download_bps > 0 { theme::PRIMARY_TEXT } else { color_sub };
+            let down_color = if task.download_bps > 0 { theme::PRIMARY_TEXT() } else { color_sub };
             let s = format!("↓ {}", format_speed(task.download_bps));
             painter.text(pos2(x, center_y), Align2::LEFT_CENTER, &s, bold.clone(), down_color);
             x += widgets::measure_text(painter, &s, bold.clone()) + 14.0;
@@ -1340,7 +1661,7 @@ fn paint_task_summary(
                     );
                 }
             } else {
-                let up_color = if task.upload_bps > 0 { theme::TEAL } else { color_muted };
+                let up_color = if task.upload_bps > 0 { theme::TEAL() } else { color_muted };
                 let s = format!("↑ {}", format_speed(task.upload_bps));
                 painter.text(pos2(x, center_y), Align2::LEFT_CENTER, &s, font.clone(), up_color);
                 x += widgets::measure_text(painter, &s, font.clone()) + 12.0;
@@ -1398,7 +1719,7 @@ fn paint_task_summary(
                 Align2::LEFT_CENTER,
                 widgets::elide(painter, text, font.clone(), right - left),
                 font,
-                theme::PURPLE,
+                theme::PURPLE(),
             );
         }
         TaskStatus::Paused => {
@@ -1416,7 +1737,7 @@ fn paint_task_summary(
             );
         }
         TaskStatus::Completed => {
-            let text = if task.kind == TaskKind::Http {
+            let mut text = if task.kind == TaskKind::Http {
                 "已完成  ·  文件已保存到本地".to_string()
             } else if task.seeding && task.upload_bps > 0 {
                 format!("已完成  ·  正在做种  ↑ {}", format_speed(task.upload_bps))
@@ -1425,12 +1746,18 @@ fn paint_task_summary(
             } else {
                 "已完成  ·  已停止上传，文件已保存到本地".to_string()
             };
+            if task.seeding {
+                text.push_str(&format!("  ·  分享率 {:.2}", task.ratio()));
+            }
+            if task.speed_limit_kib > 0 {
+                text.push_str(&format!("  ·  限速 {} KB/s", task.speed_limit_kib));
+            }
             painter.text(
                 pos2(left, center_y),
                 Align2::LEFT_CENTER,
                 widgets::elide(painter, &text, font.clone(), right - left),
                 font,
-                Color32::from_rgb(11, 132, 102),
+                theme::SUCCESS_TEXT(),
             );
         }
         TaskStatus::Error(message) => {
@@ -1440,7 +1767,7 @@ fn paint_task_summary(
                 Align2::LEFT_CENTER,
                 widgets::elide(painter, &text, font.clone(), right - left),
                 font,
-                theme::RED,
+                theme::RED(),
             );
         }
     }

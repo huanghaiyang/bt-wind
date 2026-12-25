@@ -27,25 +27,25 @@ pub struct IconButtonStyle {
 impl IconButtonStyle {
     pub fn neutral() -> Self {
         Self {
-            color: theme::TEXT_SUB,
-            hover_bg: theme::SLATE_SOFT,
-            hover_color: theme::TEXT,
+            color: theme::TEXT_SUB(),
+            hover_bg: theme::SLATE_SOFT(),
+            hover_color: theme::TEXT(),
         }
     }
 
     pub fn primary() -> Self {
         Self {
-            color: theme::PRIMARY_TEXT,
-            hover_bg: theme::PRIMARY_SOFT_HOVER,
-            hover_color: theme::PRIMARY,
+            color: theme::PRIMARY_TEXT(),
+            hover_bg: theme::PRIMARY_SOFT_HOVER(),
+            hover_color: theme::PRIMARY(),
         }
     }
 
     pub fn danger() -> Self {
         Self {
-            color: theme::TEXT_SUB,
-            hover_bg: theme::RED_SOFT,
-            hover_color: theme::RED,
+            color: theme::TEXT_SUB(),
+            hover_bg: theme::RED_SOFT(),
+            hover_color: theme::RED(),
         }
     }
 
@@ -169,48 +169,48 @@ fn paint_button(
             let bg = if !enabled {
                 Color32::from_rgb(180, 202, 244)
             } else if pressed {
-                theme::PRIMARY_PRESSED
+                theme::PRIMARY_PRESSED()
             } else if hovered {
-                theme::PRIMARY_HOVER
+                theme::PRIMARY_HOVER()
             } else {
-                theme::PRIMARY
+                theme::PRIMARY()
             };
             (bg, Color32::WHITE, Color32::TRANSPARENT)
         }
         ButtonKind::Secondary => {
             let bg = if !enabled {
-                theme::SURFACE_ALT
+                theme::SURFACE_ALT()
             } else if pressed {
                 Color32::from_rgb(236, 241, 248)
             } else if hovered {
-                theme::SURFACE_ALT
+                theme::SURFACE_ALT()
             } else {
-                theme::SURFACE
+                theme::SURFACE()
             };
             let border = if !enabled {
-                theme::BORDER
+                theme::BORDER()
             } else if hovered {
-                theme::BORDER_STRONG
+                theme::BORDER_STRONG()
             } else {
-                theme::BORDER
+                theme::BORDER()
             };
-            let fg = if enabled { theme::TEXT } else { theme::TEXT_MUTED };
+            let fg = if enabled { theme::TEXT() } else { theme::TEXT_MUTED() };
             (bg, fg, border)
         }
         ButtonKind::Soft => {
             let bg = if !enabled {
-                theme::SLATE_SOFT
+                theme::SLATE_SOFT()
             } else if pressed {
                 Color32::from_rgb(205, 223, 255)
             } else if hovered {
-                theme::PRIMARY_SOFT_HOVER
+                theme::PRIMARY_SOFT_HOVER()
             } else {
-                theme::PRIMARY_SOFT
+                theme::PRIMARY_SOFT()
             };
             let fg = if enabled {
-                theme::PRIMARY_TEXT
+                theme::PRIMARY_TEXT()
             } else {
-                theme::TEXT_MUTED
+                theme::TEXT_MUTED()
             };
             (bg, fg, Color32::TRANSPARENT)
         }
@@ -220,9 +220,9 @@ fn paint_button(
             } else if pressed {
                 Color32::from_rgb(194, 46, 52)
             } else if hovered {
-                theme::RED_HOVER
+                theme::RED_HOVER()
             } else {
-                theme::RED
+                theme::RED()
             };
             (bg, Color32::WHITE, Color32::TRANSPARENT)
         }
@@ -230,11 +230,11 @@ fn paint_button(
             let bg = if pressed {
                 Color32::from_rgb(252, 222, 224)
             } else if hovered {
-                theme::RED_SOFT
+                theme::RED_SOFT()
             } else {
                 Color32::TRANSPARENT
             };
-            let fg = if enabled { theme::RED } else { theme::TEXT_MUTED };
+            let fg = if enabled { theme::RED() } else { theme::TEXT_MUTED() };
             (bg, fg, Color32::TRANSPARENT)
         }
     };
@@ -296,7 +296,7 @@ pub fn icon_button_at(
             .rect_filled(rect, (rect.width() * 0.28).min(10.0) as u8, style.hover_bg);
     }
     let color = if !enabled {
-        theme::TEXT_MUTED
+        theme::TEXT_MUTED()
     } else if hovered {
         style.hover_color
     } else {
@@ -323,9 +323,9 @@ pub fn toggle_at(ui: &mut Ui, rect: Rect, value: &mut bool) -> Response {
     }
     let track = if *value {
         if response.hovered() {
-            theme::PRIMARY_HOVER
+            theme::PRIMARY_HOVER()
         } else {
-            theme::PRIMARY
+            theme::PRIMARY()
         }
     } else if response.hovered() {
         Color32::from_rgb(190, 202, 220)
@@ -415,15 +415,15 @@ pub fn text_input_at(
             .frame(Frame::NONE)
             .margin(Margin::same(0))
             .desired_width(f32::INFINITY)
-            .hint_text(theme::text(hint, 14.0, theme::TEXT_MUTED))
+            .hint_text(theme::text(hint, 14.0, theme::TEXT_MUTED()))
             .font(theme::font(14.0))
-            .text_color(theme::TEXT),
+            .text_color(theme::TEXT()),
     );
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
             10,
-            Stroke::new(1.5, theme::PRIMARY),
+            Stroke::new(1.5, theme::PRIMARY()),
             StrokeKind::Inside,
         );
     }
@@ -448,15 +448,15 @@ pub fn text_area_at(
             .margin(Margin::same(0))
             .desired_width(f32::INFINITY)
             .desired_rows(5)
-            .hint_text(theme::text(hint, 13.5, theme::TEXT_MUTED))
+            .hint_text(theme::text(hint, 13.5, theme::TEXT_MUTED()))
             .font(theme::font(13.5))
-            .text_color(theme::TEXT),
+            .text_color(theme::TEXT()),
     );
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,
             12,
-            Stroke::new(1.5, theme::PRIMARY),
+            Stroke::new(1.5, theme::PRIMARY()),
             StrokeKind::Inside,
         );
     }
@@ -464,13 +464,13 @@ pub fn text_area_at(
 }
 
 fn paint_input_backdrop(painter: &Painter, rect: Rect, error: bool) {
-    painter.rect_filled(rect, 10, theme::SURFACE);
+    painter.rect_filled(rect, 10, theme::SURFACE());
     painter.rect_stroke(
         rect,
         10,
         Stroke::new(
             1.0,
-            if error { theme::RED } else { theme::BORDER },
+            if error { theme::RED() } else { theme::BORDER() },
         ),
         StrokeKind::Inside,
     );
@@ -494,7 +494,7 @@ pub fn modal_scrim(ctx: &egui::Context, salt: &'static str) -> Response {
 
 pub fn modal_frame() -> Frame {
     Frame::new()
-        .fill(theme::SURFACE)
+        .fill(theme::SURFACE())
         .corner_radius(18)
         .inner_margin(Margin::same(24))
         .shadow(egui::Shadow {

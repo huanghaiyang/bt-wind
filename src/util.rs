@@ -365,6 +365,102 @@ pub fn unique_file_path(dir: &Path, file_name: &str) -> PathBuf {
     dir.join(format!("{stem}-{}", std::process::id()))
 }
 
+/// 下载完成后按设置执行动作（默认 `None` 不执行任何操作）。
+/// 返回面向用户的结果描述，供事件通知/Toast 使用。
+pub fn perform_after_complete(
+    action: crate::settings::AfterComplete,
+    content_path: &Path,
+) -> Option<String> {
+    use crate::settings::AfterComplete;
+    match action {
+        AfterComplete::None => None,
+        AfterComplete::Shutdown => {
+            if crate::win_shell::shutdown_system(60) {
+                Some("已按设置计划在 60 秒后关机（可用 shutdown /a 取消）".to_string())
+            } else {
+                Some("已按设置请求关机，但当前系统不支持自动关机".to_string())
+            }
+        }
+        AfterComplete::Sleep => {
+            if crate::win_shell::suspend_system() {
+                Some("已按设置请求系统休眠".to_string())
+            } else {
+                Some("已按设置请求休眠，但当前系统不支持自动休眠".to_string())
+            }
+        }
+        AfterComplete::OpenFolder => {
+            let folder = if content_path.is_dir() {
+                content_path.to_path_buf()
+            } else {
+                content_path
+                    .parent()
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| content_path.to_path_buf())
+            };
+            open_folder_native(&folder, content_path.is_file().then_some(content_path));
+            Some(format!("已按设置打开文件夹：{}", folder.display()))
+        }
+        AfterComplete::OpenFile => {
+            if content_path.is_file() {
+                open_file_native(content_path);
+                Some(format!("已按设置打开文件：{}", content_path.display()))
+            } else if content_path.is_dir() {
+                open_folder_native(content_path, None);
+                Some(format!("已按设置打开文件夹：{}", content_path.display()))
+            } else {
+                Some(format!(
+                    "完成动作未执行：文件不存在（{}）",
+                    content_path.display()
+                ))
+            }
+        }
+    }
+}
+
+pub fn open_folder_native(folder: &Path, select_file: Option<&Path>) {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(file) = select_file {
+            let mut arg = std::ffi::OsString::from("/select,");
+            arg.push(file.as_os_str());
+            let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        } else {
+            let _ = std::process::Command::new("explorer").arg(folder).spawn();
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(file) = select_file {
+            let _ = std::process::Command::new("open").arg("-R").arg(file).spawn();
+        } else {
+            let _ = std::process::Command::new("open").arg(folder).spawn();
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+    }
+}
+
+pub fn open_file_native(path: &Path) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/C").arg("start").arg("");
+        cmd.raw_arg(format!("\"{}\"", path.display()));
+        let _ = cmd.spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(path).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
