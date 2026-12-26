@@ -21,6 +21,106 @@ pub enum CloseAction {
     Exit,
 }
 
+/// 任务列表排序方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskSort {
+    /// 手动拖拽顺序（默认）。
+    Manual,
+    /// 按添加时间（任务编号）排序。
+    AddedTime,
+    /// 按任务名称排序。
+    Name,
+    /// 按下载进度排序。
+    Progress,
+    /// 按实时下载速度排序。
+    DownloadSpeed,
+    /// 按文件总大小排序。
+    TotalSize,
+    /// 按任务状态排序：下载中 / 校验中 / 排队中 / 已暂停 / 出错 / 已完成。
+    Status,
+}
+
+impl Default for TaskSort {
+    fn default() -> Self {
+        Self::Manual
+    }
+}
+
+impl TaskSort {
+    pub const ALL: [TaskSort; 7] = [
+        TaskSort::Manual,
+        TaskSort::AddedTime,
+        TaskSort::Name,
+        TaskSort::Progress,
+        TaskSort::DownloadSpeed,
+        TaskSort::TotalSize,
+        TaskSort::Status,
+    ];
+
+    /// 下拉菜单里的完整名称。
+    pub fn label(self) -> &'static str {
+        match self {
+            TaskSort::Manual => "手动排序",
+            TaskSort::AddedTime => "添加时间",
+            TaskSort::Name => "任务名称",
+            TaskSort::Progress => "下载进度",
+            TaskSort::DownloadSpeed => "下载速度",
+            TaskSort::TotalSize => "文件大小",
+            TaskSort::Status => "任务状态",
+        }
+    }
+
+    /// 排序按钮上的简短名称。
+    pub fn button_label(self) -> &'static str {
+        match self {
+            TaskSort::Manual => "手动",
+            TaskSort::AddedTime => "时间",
+            TaskSort::Name => "名称",
+            TaskSort::Progress => "进度",
+            TaskSort::DownloadSpeed => "速度",
+            TaskSort::TotalSize => "大小",
+            TaskSort::Status => "状态",
+        }
+    }
+
+    /// 首次选择该排序方式时的默认方向（true 为降序）。
+    pub fn default_desc(self) -> bool {
+        match self {
+            TaskSort::Manual | TaskSort::Name | TaskSort::Status => false,
+            TaskSort::AddedTime | TaskSort::Progress | TaskSort::DownloadSpeed | TaskSort::TotalSize => true,
+        }
+    }
+
+    /// 当前方向的中文说明。
+    pub fn order_label(self, desc: bool) -> &'static str {
+        match self {
+            TaskSort::Manual => "",
+            TaskSort::Name => {
+                if desc {
+                    "Z → A"
+                } else {
+                    "A → Z"
+                }
+            }
+            TaskSort::Status => {
+                if desc {
+                    "倒序"
+                } else {
+                    "正序"
+                }
+            }
+            _ => {
+                if desc {
+                    "从高到低"
+                } else {
+                    "从低到高"
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
@@ -109,6 +209,10 @@ pub struct Settings {
     pub theme: ThemeMode,
     /// 用户拖拽排序后的任务顺序（info_hash 列表）。
     pub task_order: Vec<String>,
+    /// 任务列表当前排序方式。
+    pub task_sort: TaskSort,
+    /// 任务列表排序方向：true 为降序。
+    pub task_sort_desc: bool,
     /// 已完成任务完成后是否弹出系统通知。
     pub notify_on_complete: bool,
 }
@@ -156,6 +260,8 @@ impl Default for Settings {
             schedule_upload_limit_kib: 0,
             theme: ThemeMode::Light,
             task_order: Vec::new(),
+            task_sort: TaskSort::Manual,
+            task_sort_desc: false,
             notify_on_complete: true,
         }
     }
@@ -203,6 +309,9 @@ impl Settings {
         let mut seen = std::collections::HashSet::new();
         self.task_order.retain(|hash| !hash.is_empty() && seen.insert(hash.clone()));
         self.task_order.truncate(2000);
+        if self.task_sort == TaskSort::Manual {
+            self.task_sort_desc = false;
+        }
         self.proxy_url = self.proxy_url.trim().to_string();
     }
 
@@ -419,6 +528,8 @@ mod tests {
         s.seed_ratio_limit = 1.5;
         s.theme = ThemeMode::Dark;
         s.task_order = vec!["aa".to_string(), "bb".to_string(), "aa".to_string()];
+        s.task_sort = TaskSort::Progress;
+        s.task_sort_desc = true;
         s.normalize();
         assert_eq!(s.task_order, vec!["aa", "bb"]);
         s.save(&root).unwrap();

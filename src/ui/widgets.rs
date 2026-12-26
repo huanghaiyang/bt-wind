@@ -395,6 +395,35 @@ pub fn paint_badge(
     rect
 }
 
+/// 在给定区域内放置垂直居中的透明单行输入控件（调用方负责边框与布局）。
+///
+/// egui 0.38 的 TextEdit 默认文本对齐是 `LEFT_TOP`，且最小高度为 `interact_size.y`；
+/// 这里显式使用 `LEFT_CENTER`，并把编辑区域按最小高度居中摆放，保证文字落在可视区域正中。
+pub fn singleline_at(
+    ui: &mut Ui,
+    rect: Rect,
+    value: &mut String,
+    hint: &str,
+    id: Id,
+    font_size: f32,
+) -> Response {
+    let edit_h = rect.height().max(ui.spacing().interact_size.y);
+    let edit_rect = Rect::from_center_size(rect.center(), vec2(rect.width().max(12.0), edit_h));
+    ui.put(
+        edit_rect,
+        TextEdit::singleline(value)
+            .id(id)
+            .frame(Frame::NONE)
+            .margin(Margin::same(0))
+            .align(Align2::LEFT_CENTER)
+            .min_size(vec2(0.0, edit_h))
+            .desired_width(f32::INFINITY)
+            .hint_text(theme::text(hint, font_size, theme::TEXT_MUTED()))
+            .font(theme::font(font_size))
+            .text_color(theme::TEXT()),
+    )
+}
+
 /// 在指定矩形内绘制带自绘边框的单行输入框（调用方负责布局）。
 pub fn text_input_at(
     ui: &mut Ui,
@@ -404,21 +433,11 @@ pub fn text_input_at(
     id: Id,
 ) -> Response {
     paint_input_backdrop(ui.painter(), rect, false);
-    let input_rect = Rect::from_center_size(
-        rect.center(),
-        vec2((rect.width() - 24.0).max(12.0), (rect.height() - 12.0).max(18.0)),
+    let edit_area = Rect::from_min_max(
+        pos2(rect.left() + 12.0, rect.top()),
+        pos2(rect.right() - 12.0, rect.bottom()),
     );
-    let response = ui.put(
-        input_rect,
-        TextEdit::singleline(value)
-            .id(id)
-            .frame(Frame::NONE)
-            .margin(Margin::same(0))
-            .desired_width(f32::INFINITY)
-            .hint_text(theme::text(hint, 14.0, theme::TEXT_MUTED()))
-            .font(theme::font(14.0))
-            .text_color(theme::TEXT()),
-    );
+    let response = singleline_at(ui, edit_area, value, hint, id, 14.0);
     if response.has_focus() {
         ui.painter().rect_stroke(
             rect,

@@ -5,8 +5,8 @@ use eframe::egui::{
 use std::{fs, path::PathBuf};
 
 use bt_wind::{
-    APP_VERSION, AfterComplete, CloseAction, ProxyMode, Settings as EngineSettings, ThemeMode,
-    settings::default_download_dir,
+    APP_VERSION, AfterComplete, CloseAction, ProxyMode, Settings as EngineSettings, TaskSort,
+    ThemeMode, settings::default_download_dir,
 };
 
 use super::{
@@ -45,6 +45,8 @@ pub struct SettingsForm {
     pub theme: ThemeMode,
     pub notify_on_complete: bool,
     pub task_order: Vec<String>,
+    pub task_sort: TaskSort,
+    pub task_sort_desc: bool,
 }
 
 impl SettingsForm {
@@ -78,6 +80,8 @@ impl SettingsForm {
             theme: settings.theme,
             notify_on_complete: settings.notify_on_complete,
             task_order: settings.task_order.clone(),
+            task_sort: settings.task_sort,
+            task_sort_desc: settings.task_sort_desc,
         }
     }
 
@@ -131,6 +135,8 @@ impl SettingsForm {
             schedule_upload_limit_kib,
             theme: self.theme,
             task_order: self.task_order.clone(),
+            task_sort: self.task_sort,
+            task_sort_desc: self.task_sort_desc,
             notify_on_complete: self.notify_on_complete,
         })
     }

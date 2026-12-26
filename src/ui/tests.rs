@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bt_wind::{Engine, Settings, TaskKind};
+use bt_wind::{Engine, Settings, TaskKind, TaskSort};
 use eframe::egui::{
     Context, DroppedFile, DroppedFileHandle, Event, Key, Modifiers, PointerButton, Pos2, RawInput,
     Rect, ViewportCommand, ViewportEvent, ViewportId, ViewportInfo, vec2,
@@ -685,6 +685,8 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         "add_magnet_custom",
         "add_torrent",
         "tasks",
+        "sort",
+        "sort_menu",
         "quick_custom",
         "tasks_pending",
         "delete",
@@ -714,6 +716,10 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         h.app.pending_labels.clear();
         h.app.pending_job_ids.clear();
         h.app.tasks.clear();
+        h.app.task_sort = TaskSort::Manual;
+        h.app.task_sort_desc = false;
+        h.app.preview_sort_menu = false;
+        eframe::egui::Popup::close_all(&h.ctx);
         h.app.apply_preview(scenario);
 
         h.screen = Rect::from_min_size(Pos2::ZERO, vec2(SCREEN_W, SCREEN_H));
@@ -1157,4 +1163,131 @@ fn traffic_page_clear_requires_second_click_and_clears_snapshot() {
     assert_eq!(h.app.traffic_snapshot.total.downloaded_bytes, 0);
     let reloaded = bt_wind::traffic::TrafficStore::load(&h.app.engine.data_dir().to_path_buf()).snapshot();
     assert!(reloaded.days.is_empty(), "清空结果应立即写入磁盘");
+}
+
+#[test]
+fn task_sort_orders_by_field_direction_and_persists() {
+    let mut h = Harness::new("task-sort");
+    h.app.apply_preview("tasks");
+    assert_eq!(
+        h.app.filtered_tasks()[0].name,
+        "Ubuntu 26.04 LTS Desktop amd64.iso",
+        "默认手动排序下新任务在前"
+    );
+
+    h.app.apply_task_sort(TaskSort::Name, false);
+    let names: Vec<String> = h
+        .app
+        .filtered_tasks()
+        .into_iter()
+        .map(|t| t.name.to_lowercase())
+        .collect();
+    assert!(
+        names.windows(2).all(|w| w[0] <= w[1]),
+        "按名称升序排列：{names:?}"
+    );
+
+    h.app.apply_task_sort(TaskSort::DownloadSpeed, true);
+    let speeds: Vec<u64> = h.app.filtered_tasks().iter().map(|t| t.download_bps).collect();
+    assert!(speeds.windows(2).all(|w| w[0] >= w[1]), "按速度降序：{speeds:?}");
+    assert_eq!(h.app.filtered_tasks()[0].name, "Ubuntu 26.04 LTS Desktop amd64.iso");
+
+    h.app.apply_task_sort(TaskSort::DownloadSpeed, false);
+    let speeds: Vec<u64> = h.app.filtered_tasks().iter().map(|t| t.download_bps).collect();
+    assert!(speeds.windows(2).all(|w| w[0] <= w[1]), "按速度升序：{speeds:?}");
+
+    h.app.apply_task_sort(TaskSort::Progress, true);
+    let ordered = h.app.filtered_tasks();
+    assert!(ordered[0].name.contains("Criterion"), "进度降序第一名应为 100% 的任务");
+    assert!(
+        ordered.windows(2).all(|w| w[0].progress >= w[1].progress),
+        "按进度降序"
+    );
+
+    h.app.apply_task_sort(TaskSort::TotalSize, true);
+    let ordered = h.app.filtered_tasks();
+    assert!(ordered[0].name.contains("Criterion"), "文件大小降序第一名应为最大任务");
+    assert!(ordered.windows(2).all(|w| w[0].total_bytes >= w[1].total_bytes));
+
+    h.app.apply_task_sort(TaskSort::Status, false);
+    let ordered = h.app.filtered_tasks();
+    assert!(ordered[0].status.is_active() && ordered[1].status.is_active());
+    assert!(ordered.last().unwrap().status.is_completed());
+    assert!(matches!(
+        ordered[ordered.len() - 2].status,
+        bt_wind::TaskStatus::Error(_)
+    ));
+
+    h.app.apply_task_sort(TaskSort::AddedTime, true);
+    assert_eq!(h.app.filtered_tasks()[0].id, 7, "添加时间降序应为最新任务");
+    h.app.apply_task_sort(TaskSort::AddedTime, false);
+    assert_eq!(h.app.filtered_tasks()[0].id, 1, "添加时间升序应为最早任务");
+
+    let saved = h.app.engine.settings();
+    assert_eq!(saved.task_sort, TaskSort::AddedTime);
+    assert!(!saved.task_sort_desc);
+
+    // 设置页保存使用旧设置快照时，不应覆盖任务页的排序选择。
+    let mut stale = saved.clone();
+    stale.task_sort = TaskSort::Status;
+    stale.task_sort_desc = true;
+    h.app.engine.apply_settings(stale).unwrap();
+    assert_eq!(h.app.engine.settings().task_sort, TaskSort::AddedTime);
+    assert!(!h.app.engine.settings().task_sort_desc);
+
+    // 切回手动排序后按拖拽顺序展示，方向状态归零。
+    let pinned = h.app.tasks[5].info_hash.clone();
+    let mut dragged: Vec<String> = vec![pinned.clone()];
+    dragged.extend(
+        h.app
+            .tasks
+            .iter()
+            .filter(|t| t.info_hash != pinned)
+            .map(|t| t.info_hash.clone()),
+    );
+    h.app.task_order = dragged;
+    h.app.apply_task_sort(TaskSort::Manual, true);
+    assert_eq!(h.app.filtered_tasks()[0].info_hash, pinned);
+    assert!(!h.app.task_sort_desc);
+    let saved = h.app.engine.settings();
+    assert_eq!(saved.task_sort, TaskSort::Manual);
+    assert!(!saved.task_sort_desc);
+}
+
+#[test]
+fn task_sort_menu_selects_field_and_direction_button_flips() {
+    let mut h = Harness::new("task-sort-click");
+    h.app.apply_preview("tasks");
+    h.app.selected_hash = None;
+    h.app.toast = None;
+    h.idle_frames(2);
+    let popup_id = eframe::egui::Id::unique("task_sort_field").with("popup");
+
+    // 标题行排序字段按钮（内容区左侧约 x=454，标题行 y=321）。
+    h.click(454.0, 321.0);
+    assert!(
+        eframe::egui::Popup::is_id_open(&h.ctx, popup_id),
+        "点击排序字段按钮应打开排序菜单"
+    );
+    // 菜单第 5 项“下载速度”：菜单顶部 y≈340，行高 34 + 间距 2。
+    h.click(500.0, 507.0);
+    assert_eq!(h.app.task_sort, TaskSort::DownloadSpeed, "应切换到按下载速度排序");
+    assert!(h.app.task_sort_desc, "下载速度默认从高到低");
+    assert!(
+        !eframe::egui::Popup::is_id_open(&h.ctx, popup_id),
+        "选择排序方式后菜单应自动关闭"
+    );
+    assert_eq!(h.app.engine.settings().task_sort, TaskSort::DownloadSpeed);
+
+    // 点击右侧方向按钮切换为升序。
+    h.click(524.0, 321.0);
+    assert!(!h.app.task_sort_desc, "点击方向按钮应切换为从低到高");
+    assert!(!h.app.engine.settings().task_sort_desc);
+
+    // 再次打开菜单选择“手动排序”（第 1 项）。
+    h.click(454.0, 321.0);
+    assert!(eframe::egui::Popup::is_id_open(&h.ctx, popup_id));
+    h.click(500.0, 363.0);
+    assert_eq!(h.app.task_sort, TaskSort::Manual, "应切回手动排序");
+    assert!(!h.app.task_sort_desc, "手动排序不保留升降序状态");
 }

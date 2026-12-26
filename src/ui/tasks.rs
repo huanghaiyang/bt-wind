@@ -4,7 +4,7 @@ use eframe::egui::{
 };
 
 use bt_wind::{
-    TaskKind, TaskStatus, TaskView, UpdateState, VerifyState,
+    TaskKind, TaskSort, TaskStatus, TaskView, UpdateState, VerifyState,
     util::{format_bytes, format_eta, format_speed, percent_text},
 };
 
@@ -254,7 +254,29 @@ impl BtWindApp {
         // 任务列表标题行
         let filtered = self.filtered_tasks();
         let title_rect = Rect::from_min_size(pos2(content.left(), y), vec2(width, 26.0));
-        paint_list_title(ui, title_rect, &self.search, filtered.len(), self.page);
+        let title_w = widgets::measure_text(ui.painter(), "任务列表", theme::bold_font(15.0));
+        let sub_text = if self.search.trim().is_empty() {
+            format!("共 {} 个任务", filtered.len())
+        } else {
+            format!("搜索到 {} 个任务", filtered.len())
+        };
+        let sub_w = widgets::measure_text(ui.painter(), &sub_text, theme::font(12.0));
+        // 右侧固定为“全部继续 / 全部暂停 / 批量管理”三个按钮，共 256。
+        let toolbar_w = 256.0;
+        let reserved_right = title_rect.right() - toolbar_w - 10.0;
+        let full_sort_w = 136.0;
+        let show_count =
+            title_rect.left() + title_w + 10.0 + sub_w + 14.0 + full_sort_w <= reserved_right;
+        let text_right = paint_list_title(ui, title_rect, &sub_text, show_count);
+        let sort_left = text_right + if show_count { 14.0 } else { 10.0 };
+        let sort_right = reserved_right.min(sort_left + full_sort_w);
+        if sort_right - sort_left >= 64.0 {
+            let sort_rect = Rect::from_min_size(
+                pos2(sort_left, title_rect.top()),
+                vec2(sort_right - sort_left, title_rect.height()),
+            );
+            self.show_sort_control(ui, sort_rect);
+        }
         self.show_list_toolbar(ui, title_rect);
         y = title_rect.bottom() + 8.0;
 
@@ -324,6 +346,7 @@ impl BtWindApp {
                                 .id(ui.scope_id().with("quick_add_input"))
                                 .frame(Frame::NONE)
                                 .margin(Margin::same(0))
+                                .align(Align2::LEFT_CENTER)
                                 .desired_width(f32::INFINITY)
                                 .hint_text(theme::text(
                                     "粘贴下载直链、磁力链接或 40 位特征码，按回车开始",
@@ -636,6 +659,215 @@ impl BtWindApp {
         total_h
     }
 
+    /// 标题行里的排序控件：字段下拉菜单 + 升/降序切换按钮。
+    fn show_sort_control(&mut self, ui: &mut Ui, rect: Rect) {
+        let current = self.task_sort;
+        let desc = self.task_sort_desc;
+        let manual = current == TaskSort::Manual;
+        let dir_w = 26.0;
+        let gap = 4.0;
+        let show_dir = rect.width() >= 84.0;
+        let field_right = if show_dir { rect.right() - dir_w - gap } else { rect.right() };
+        let field_rect = Rect::from_min_max(rect.min, pos2(field_right, rect.max.y));
+        let field_id = egui::Id::unique("task_sort_field");
+        let field_resp = ui
+            .interact(field_rect, field_id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let popup_open = egui::Popup::is_id_open(ui.ctx(), field_id.with("popup"));
+        {
+            let painter = ui.painter();
+            let hovered = field_resp.hovered() || field_resp.is_pointer_button_down_on();
+            let active = !manual;
+            let bg = if popup_open || hovered {
+                if active {
+                    theme::PRIMARY_SOFT_HOVER()
+                } else {
+                    theme::SURFACE_ALT()
+                }
+            } else if active {
+                theme::PRIMARY_SOFT()
+            } else {
+                theme::SURFACE()
+            };
+            let border = if popup_open {
+                theme::PRIMARY()
+            } else if hovered || active {
+                theme::BORDER_STRONG()
+            } else {
+                theme::BORDER()
+            };
+            painter.rect_filled(field_rect, 8, bg);
+            painter.rect_stroke(field_rect, 8, Stroke::new(1.0, border), StrokeKind::Inside);
+            let label = if field_rect.width() >= 96.0 {
+                format!("排序：{}", current.button_label())
+            } else {
+                current.button_label().to_string()
+            };
+            let font = if active {
+                theme::bold_font(12.0)
+            } else {
+                theme::font(12.0)
+            };
+            let text_color = if active { theme::PRIMARY_TEXT() } else { theme::TEXT() };
+            let label = widgets::elide(painter, &label, font.clone(), (field_rect.width() - 34.0).max(12.0));
+            painter.text(
+                pos2(field_rect.left() + 11.0, field_rect.center().y),
+                Align2::LEFT_CENTER,
+                label,
+                font,
+                text_color,
+            );
+            let cx = field_rect.right() - 15.0;
+            let cy = field_rect.center().y + 0.5;
+            let chevron = Stroke::new(
+                1.6,
+                if active { theme::PRIMARY_TEXT() } else { theme::TEXT_SUB() },
+            );
+            painter.line_segment([pos2(cx - 4.0, cy - 2.0), pos2(cx, cy + 2.0)], chevron);
+            painter.line_segment([pos2(cx, cy + 2.0), pos2(cx + 4.0, cy - 2.0)], chevron);
+        }
+        let field_resp = field_resp
+            .on_hover_text("任务排序方式：点击选择排序字段；切回「手动排序」后可拖拽调整顺序");
+
+        if show_dir {
+            let dir_rect = Rect::from_min_max(pos2(rect.right() - dir_w, rect.top()), rect.max);
+            let dir_id = egui::Id::unique("task_sort_direction");
+            let dir_resp = ui.interact(
+                dir_rect,
+                dir_id,
+                if manual { Sense::hover() } else { Sense::click() },
+            );
+            let dir_resp = if manual {
+                dir_resp.on_hover_text("手动排序：直接拖拽任务卡片即可调整顺序")
+            } else {
+                dir_resp
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_text(format!(
+                        "当前：{}，点击切换为{}",
+                        current.order_label(desc),
+                        current.order_label(!desc)
+                    ))
+            };
+            let hovered = dir_resp.hovered();
+            let pressed = dir_resp.is_pointer_button_down_on();
+            let painter = ui.painter();
+            let (bg, fg, border) = if manual {
+                (theme::SLATE_SOFT(), theme::TEXT_MUTED(), theme::BORDER())
+            } else if pressed {
+                (
+                    Color32::from_rgb(236, 241, 248),
+                    theme::PRIMARY_TEXT(),
+                    theme::BORDER_STRONG(),
+                )
+            } else if hovered {
+                (theme::SURFACE_ALT(), theme::PRIMARY_TEXT(), theme::BORDER_STRONG())
+            } else {
+                (theme::SURFACE(), theme::TEXT_SUB(), theme::BORDER())
+            };
+            painter.rect_filled(dir_rect, 8, bg);
+            painter.rect_stroke(dir_rect, 8, Stroke::new(1.0, border), StrokeKind::Inside);
+            let cx = dir_rect.center().x;
+            let cy = dir_rect.center().y;
+            let stroke = Stroke::new(1.6, fg);
+            painter.line_segment([pos2(cx, cy - 5.5), pos2(cx, cy + 5.5)], stroke);
+            if manual {
+                painter.line_segment([pos2(cx - 3.5, cy - 2.0), pos2(cx, cy - 5.5)], stroke);
+                painter.line_segment([pos2(cx, cy - 5.5), pos2(cx + 3.5, cy - 2.0)], stroke);
+                painter.line_segment([pos2(cx - 3.5, cy + 2.0), pos2(cx, cy + 5.5)], stroke);
+                painter.line_segment([pos2(cx, cy + 5.5), pos2(cx + 3.5, cy + 2.0)], stroke);
+            } else if desc {
+                painter.line_segment([pos2(cx - 3.5, cy + 2.0), pos2(cx, cy + 5.5)], stroke);
+                painter.line_segment([pos2(cx, cy + 5.5), pos2(cx + 3.5, cy + 2.0)], stroke);
+            } else {
+                painter.line_segment([pos2(cx - 3.5, cy - 2.0), pos2(cx, cy - 5.5)], stroke);
+                painter.line_segment([pos2(cx, cy - 5.5), pos2(cx + 3.5, cy - 2.0)], stroke);
+            }
+            if dir_resp.clicked() && !manual {
+                self.apply_task_sort(current, !desc);
+            }
+        }
+
+        #[cfg(debug_assertions)]
+        if std::mem::take(&mut self.preview_sort_menu) {
+            egui::Popup::open_id(ui.ctx(), field_id.with("popup"));
+        }
+        let popup = egui::Popup::menu(&field_resp)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+            .gap(6.0)
+            .width(196.0)
+            .frame(
+                Frame::new()
+                    .fill(theme::SURFACE())
+                    .corner_radius(12)
+                    .stroke(Stroke::new(1.0, theme::BORDER()))
+                    .inner_margin(Margin::same(6))
+                    .shadow(egui::Shadow {
+                        offset: [0, 10],
+                        blur: 30,
+                        spread: 0,
+                        color: Color32::from_black_alpha(46),
+                    }),
+            );
+        let chosen = popup
+            .show(|ui| {
+                ui.set_width(184.0);
+                ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
+                let mut picked = None;
+                for option in TaskSort::ALL {
+                    let selected = option == current;
+                    let (row, resp) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), 34.0),
+                        Sense::click(),
+                    );
+                    let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                    let bg = if selected {
+                        theme::PRIMARY_SOFT()
+                    } else if resp.hovered() {
+                        theme::SURFACE_ALT()
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    let painter = ui.painter();
+                    painter.rect_filled(row, 8, bg);
+                    let font = if selected {
+                        theme::bold_font(13.0)
+                    } else {
+                        theme::font(13.0)
+                    };
+                    let color = if selected { theme::PRIMARY_TEXT() } else { theme::TEXT() };
+                    painter.text(
+                        pos2(row.left() + 12.0, row.center().y),
+                        Align2::LEFT_CENTER,
+                        option.label(),
+                        font,
+                        color,
+                    );
+                    if selected {
+                        let cx = row.right() - 17.0;
+                        let cy = row.center().y;
+                        let stroke = Stroke::new(1.9, theme::PRIMARY());
+                        painter.line_segment([pos2(cx - 4.5, cy + 0.4), pos2(cx - 1.4, cy + 3.6)], stroke);
+                        painter.line_segment([pos2(cx - 1.4, cy + 3.6), pos2(cx + 4.8, cy - 3.4)], stroke);
+                    }
+                    if resp.clicked() {
+                        picked = Some(option);
+                    }
+                }
+                picked
+            })
+            .and_then(|response| response.inner);
+        if let Some(option) = chosen {
+            let new_desc = if option == TaskSort::Manual {
+                false
+            } else if option == self.task_sort {
+                self.task_sort_desc
+            } else {
+                option.default_desc()
+            };
+            self.apply_task_sort(option, new_desc);
+        }
+    }
+
     fn show_list_toolbar(&mut self, ui: &mut Ui, rect: Rect) {
         let batch_w = 88.0;
         let action_w = 78.0;
@@ -723,21 +955,37 @@ impl BtWindApp {
 
     pub(crate) fn ordered_tasks(&self) -> Vec<TaskView> {
         let mut tasks = self.tasks.clone();
-        let order = &self.task_order;
-        tasks.sort_by(|a, b| {
-            let pa = order.iter().position(|h| h == &a.info_hash);
-            let pb = order.iter().position(|h| h == &b.info_hash);
-            match (pa, pb) {
-                (Some(ia), Some(ib)) => ia.cmp(&ib),
-                (Some(_), None) => std::cmp::Ordering::Greater,
-                (None, Some(_)) => std::cmp::Ordering::Less,
-                (None, None) => b.id.cmp(&a.id),
-            }
-        });
+        if self.task_sort == TaskSort::Manual {
+            let order = &self.task_order;
+            tasks.sort_by(|a, b| {
+                let pa = order.iter().position(|h| h == &a.info_hash);
+                let pb = order.iter().position(|h| h == &b.info_hash);
+                match (pa, pb) {
+                    (Some(ia), Some(ib)) => ia.cmp(&ib),
+                    (Some(_), None) => std::cmp::Ordering::Greater,
+                    (None, Some(_)) => std::cmp::Ordering::Less,
+                    (None, None) => b.id.cmp(&a.id),
+                }
+            });
+        } else {
+            let sort = self.task_sort;
+            let desc = self.task_sort_desc;
+            tasks.sort_by(|a, b| {
+                let primary = compare_task_field(sort, a, b);
+                let primary = if desc { primary.reverse() } else { primary };
+                // 主排序字段相同时，新添加的任务排在前面，保证顺序稳定可预期。
+                primary.then_with(|| b.id.cmp(&a.id))
+            });
+        }
         tasks
     }
 
     fn finish_drag_reorder(&mut self, target_hash: Option<&str>) {
+        if !self.manual_task_sort() {
+            self.dragging_task = None;
+            self.drag_target = None;
+            return;
+        }
         let Some(source) = self.dragging_task.take() else {
             return;
         };
@@ -915,8 +1163,9 @@ impl BtWindApp {
         let hovered = row_response.hovered();
         let style = task_status_style(task);
 
-        // 拖拽排序：按住卡片上下拖动，松开后把源任务插到目标位置之前。
-        if self.dragging_task.is_some() {
+        // 拖拽排序：仅在手动排序模式下生效；按住卡片上下拖动，松开后把源任务插到目标位置之前。
+        let manual_sort = self.manual_task_sort();
+        if manual_sort && self.dragging_task.is_some() {
             let pointer_down = ui.input(|i| i.pointer.primary_down());
             if !pointer_down {
                 let target = self.drag_target.clone().or_else(|| {
@@ -931,7 +1180,7 @@ impl BtWindApp {
                 self.drag_target = Some(task.info_hash.clone());
             }
         }
-        if row_response.drag_started() && !self.multi_select_mode {
+        if manual_sort && row_response.drag_started() && !self.multi_select_mode {
             self.dragging_task = Some(task.info_hash.clone());
             self.drag_target = None;
         }
@@ -1478,34 +1727,67 @@ fn paint_pending_banner(ui: &Ui, rect: Rect, labels: &[String]) {
     );
 }
 
-fn paint_list_title(
-    ui: &Ui,
-    rect: Rect,
-    search: &str,
-    filtered_count: usize,
-    _page: Page,
-) {
+/// 绘制任务列表标题与任务数量，返回文字末尾的 x 坐标（供排序控件定位）。
+fn paint_list_title(ui: &Ui, rect: Rect, sub: &str, show_count: bool) -> f32 {
     let painter = ui.painter();
+    let title_font = theme::bold_font(15.0);
     painter.text(
         pos2(rect.left(), rect.center().y),
         Align2::LEFT_CENTER,
         "任务列表",
-        theme::bold_font(15.0),
+        title_font.clone(),
         theme::TEXT(),
     );
-    let title_w = widgets::measure_text(painter, "任务列表", theme::bold_font(15.0));
-    let sub = if search.trim().is_empty() {
-        format!("共 {filtered_count} 个任务")
-    } else {
-        format!("搜索到 {filtered_count} 个任务")
-    };
+    let title_w = widgets::measure_text(painter, "任务列表", title_font);
+    if !show_count {
+        return rect.left() + title_w;
+    }
+    let sub_font = theme::font(12.0);
+    let sub_x = rect.left() + title_w + 10.0;
     painter.text(
-        pos2(rect.left() + title_w + 10.0, rect.center().y + 1.0),
+        pos2(sub_x, rect.center().y + 1.0),
         Align2::LEFT_CENTER,
         sub,
-        theme::font(12.0),
+        sub_font.clone(),
         theme::TEXT_MUTED(),
     );
+    sub_x + widgets::measure_text(painter, sub, sub_font)
+}
+
+/// 按指定字段比较两个任务（不含方向与并列兜底规则）。
+fn compare_task_field(sort: TaskSort, a: &TaskView, b: &TaskView) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match sort {
+        TaskSort::Manual => Ordering::Equal,
+        TaskSort::AddedTime => a.id.cmp(&b.id),
+        TaskSort::Name => a
+            .name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+        TaskSort::Progress => a.progress.total_cmp(&b.progress),
+        TaskSort::DownloadSpeed => a.download_bps.cmp(&b.download_bps),
+        TaskSort::TotalSize => a.total_bytes.cmp(&b.total_bytes),
+        TaskSort::Status => task_status_sort_rank(a).cmp(&task_status_sort_rank(b)),
+    }
+}
+
+/// 状态排序权重：下载中 → 校验/获取信息 → 排队中 → 已暂停 → 出错 → 已完成。
+fn task_status_sort_rank(task: &TaskView) -> u8 {
+    use bt_wind::TaskStatus;
+    if task.status.is_completed() {
+        5
+    } else if matches!(task.status, TaskStatus::Error(_)) {
+        4
+    } else if task.queued {
+        2
+    } else if matches!(task.status, TaskStatus::Checking | TaskStatus::FetchingMetadata) {
+        1
+    } else if matches!(task.status, TaskStatus::Downloading) {
+        0
+    } else {
+        3
+    }
 }
 
 fn paint_task_summary(

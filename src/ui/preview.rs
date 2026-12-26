@@ -6,8 +6,8 @@
 use std::{fs, sync::Arc};
 
 use bt_wind::{
-    DailyTraffic, MonthlyTraffic, TaskKind, TaskStatus, TaskView, TrafficSnapshot, TrafficTotals,
-    UpdateState, VerifyState, engine::FileView,
+    DailyTraffic, MonthlyTraffic, TaskKind, TaskSort, TaskStatus, TaskView, TrafficSnapshot,
+    TrafficTotals, UpdateState, VerifyState, engine::FileView,
 };
 
 use super::app::{BtWindApp, Page, ToastKind};
@@ -454,6 +454,19 @@ impl BtWindApp {
                 let tasks = fake_tasks(&download_dir);
                 self.selected_hash = Some(tasks[1].info_hash.clone());
                 self.tasks = tasks;
+            }
+            "sort" => {
+                self.tasks = fake_tasks(&download_dir);
+                self.selected_hash = None;
+                self.task_sort = TaskSort::DownloadSpeed;
+                self.task_sort_desc = true;
+            }
+            "sort_menu" => {
+                self.tasks = fake_tasks(&download_dir);
+                self.selected_hash = None;
+                self.task_sort = TaskSort::Progress;
+                self.task_sort_desc = true;
+                self.preview_sort_menu = true;
             }
             "quick_custom" => {
                 let tasks = fake_tasks(&download_dir);

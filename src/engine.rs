@@ -1,6 +1,6 @@
 use crate::{
     http::{HttpManager, add_http_task},
-    settings::{Settings, session_dir},
+    settings::{Settings, TaskSort, session_dir},
     torrent_queue::{
         ParsedTorrent, parse_torrent_bytes, parse_worker_count, read_torrent_file,
     },
@@ -894,8 +894,10 @@ impl Engine {
             Settings::validate_download_dir(&new_settings.download_dir)?;
 
         let old = self.settings();
-        // 任务拖拽顺序由 set_task_order 独立维护，设置页保存不应覆盖它。
+        // 任务拖拽顺序与列表排序方式由任务页独立维护，设置页保存不应覆盖它们。
         new_settings.task_order = old.task_order.clone();
+        new_settings.task_sort = old.task_sort;
+        new_settings.task_sort_desc = old.task_sort_desc;
         let restart_required = old.listen_port != new_settings.listen_port
             || old.dht_enabled != new_settings.dht_enabled
             || old.tray_enabled != new_settings.tray_enabled;
@@ -1218,6 +1220,19 @@ impl Engine {
         settings.save(&self.data_dir).ok();
         if let Ok(mut guard) = self.settings.write() {
             guard.task_order = settings.task_order;
+        }
+    }
+
+    /// 保存任务列表排序方式与方向（手动排序时忽略方向）。
+    pub fn set_task_sort(&self, sort: TaskSort, desc: bool) {
+        let mut settings = self.settings();
+        settings.task_sort = sort;
+        settings.task_sort_desc = desc;
+        settings.normalize();
+        settings.save(&self.data_dir).ok();
+        if let Ok(mut guard) = self.settings.write() {
+            guard.task_sort = settings.task_sort;
+            guard.task_sort_desc = settings.task_sort_desc;
         }
     }
 

@@ -6,7 +6,7 @@ use std::{
 };
 
 use bt_wind::{
-    CloseAction, Engine, EngineEvent, TaskView, TrafficSnapshot,
+    CloseAction, Engine, EngineEvent, TaskSort, TaskView, TrafficSnapshot,
 };
 
 use super::{
@@ -112,6 +112,9 @@ pub struct BtWindApp {
     pub(crate) drag_target: Option<String>,
     /// 与引擎设置同步的任务排序列表。
     pub(crate) task_order: Vec<String>,
+    /// 任务列表排序方式与方向（默认手动拖拽排序）。
+    pub(crate) task_sort: TaskSort,
+    pub(crate) task_sort_desc: bool,
     /// 当前界面主题是否为深色。
     pub(crate) dark_mode: bool,
     /// 设置保存后待应用的界面主题。
@@ -126,6 +129,9 @@ pub struct BtWindApp {
     pub(crate) traffic_clear_armed: bool,
     /// 仅用于预览：设置页初始滚动偏移。
     pub(crate) preview_settings_scroll: f32,
+    /// 仅用于预览：打开任务排序下拉菜单。
+    #[cfg(debug_assertions)]
+    pub(crate) preview_sort_menu: bool,
 }
 
 impl BtWindApp {
@@ -148,6 +154,8 @@ impl BtWindApp {
         Self {
             boot_listen_port: settings.listen_port,
             boot_dht_enabled: settings.dht_enabled,
+            task_sort: settings.task_sort,
+            task_sort_desc: settings.task_sort_desc,
             settings_form: SettingsForm::from_settings(&settings),
             task_order: settings.task_order.clone(),
             dark_mode,
@@ -175,6 +183,8 @@ impl BtWindApp {
             hidden_to_tray: false,
             traffic_clear_armed: false,
             preview_settings_scroll: 0.0,
+            #[cfg(debug_assertions)]
+            preview_sort_menu: false,
             traffic_snapshot,
             traffic_range: TrafficRange::Day,
             exit_confirm: false,
@@ -235,6 +245,29 @@ impl BtWindApp {
 
     pub(crate) fn total_upload_bps(&self) -> u64 {
         self.tasks.iter().map(|t| t.upload_bps).sum()
+    }
+
+    /// 切换任务列表排序方式与方向，并持久化到设置。
+    pub(crate) fn apply_task_sort(&mut self, sort: TaskSort, desc: bool) {
+        let desc = if sort == TaskSort::Manual { false } else { desc };
+        if self.task_sort == sort && self.task_sort_desc == desc {
+            return;
+        }
+        self.task_sort = sort;
+        self.task_sort_desc = desc;
+        self.dragging_task = None;
+        self.drag_target = None;
+        self.engine.set_task_sort(sort, desc);
+        let message = if sort == TaskSort::Manual {
+            "已切换为手动排序，可拖拽任务卡片调整顺序".to_string()
+        } else {
+            format!("已按「{}」排序（{}）", sort.label(), sort.order_label(desc))
+        };
+        self.toast(message, ToastKind::Info);
+    }
+
+    pub(crate) fn manual_task_sort(&self) -> bool {
+        self.task_sort == TaskSort::Manual
     }
 
     pub(crate) fn selected_task(&self) -> Option<TaskView> {
@@ -975,20 +1008,18 @@ impl BtWindApp {
                     theme::TEXT_MUTED(),
                     1.7,
                 );
-                let input_rect = egui::Rect::from_min_max(
-                    egui::pos2(search_rect.left() + 32.0, search_rect.top() + 6.0),
-                    egui::pos2(search_rect.right() - 10.0, search_rect.bottom() - 6.0),
-                );
                 let search_id = ui.scope_id().with("header_search");
-                let resp = ui.put(
-                    input_rect,
-                    egui::TextEdit::singleline(&mut self.search)
-                        .id(search_id)
-                        .frame(Frame::NONE)
-                        .margin(Margin::same(0))
-                        .desired_width(f32::INFINITY)
-                        .hint_text(theme::text("搜索任务", 13.5, theme::TEXT_MUTED()))
-                        .font(theme::font(13.5)),
+                let search_area = egui::Rect::from_min_max(
+                    egui::pos2(search_rect.left() + 32.0, search_rect.top()),
+                    egui::pos2(search_rect.right() - 10.0, search_rect.bottom()),
+                );
+                let resp = super::widgets::singleline_at(
+                    ui,
+                    search_area,
+                    &mut self.search,
+                    "搜索任务",
+                    search_id,
+                    13.5,
                 );
                 if resp.has_focus() {
                     ui.painter().rect_stroke(
