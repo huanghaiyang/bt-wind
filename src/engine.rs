@@ -1634,11 +1634,12 @@ impl Engine {
             return;
         }
         let session = self.session.clone();
+        let settings = self.settings.clone();
         let archive = self.archive.clone();
         let bt_verify = self.bt_verify.clone();
         let tx = self.events_tx.clone();
         self.runtime().spawn(async move {
-            match delete_bt_task_inner(&session, &archive, &info_hash, delete_files).await {
+            match delete_bt_task_inner(&session, &settings, &archive, &info_hash, delete_files).await {
                 Ok(()) => {
                     archive.forget_completed(&info_hash);
                     if let Ok(mut states) = bt_verify.write() {
@@ -3690,16 +3691,30 @@ fn remove_archive_metadata(archive: &ArchiveContext, info_hash: &str) -> Result<
 
 async fn delete_archive_files(record: &ArchivedBtTask) -> Result<()> {
     let output_folder = record.output_folder.clone();
-    let is_multi_file = record.is_multi_file;
     let file_paths: Vec<PathBuf> = record
         .files
         .iter()
         .filter(|file| !file.padding)
         .map(|file| output_folder.join(&file.path))
         .collect();
+    delete_downloaded_paths(file_paths, output_folder, record.is_multi_file).await
+}
+
+/// 删除已下载文件并清理空目录。所有文件都会尝试删除；即使个别文件被占用，
+/// 也把错误返回给调用方，而不是静默忽略并让任务记录直接消失。
+async fn delete_downloaded_paths(
+    file_paths: Vec<PathBuf>,
+    output_folder: PathBuf,
+    is_multi_file: bool,
+) -> Result<()> {
     tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut first_error: Option<anyhow::Error> = None;
         for path in &file_paths {
-            remove_path_blocking(path)?;
+            if let Err(err) = remove_path_blocking(path) {
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+            }
         }
         let mut dirs: Vec<PathBuf> = Vec::new();
         for path in &file_paths {
@@ -3733,6 +3748,9 @@ async fn delete_archive_files(record: &ArchivedBtTask) -> Result<()> {
         for dir in dirs {
             let _ = fs::remove_dir(&dir);
         }
+        if let Some(err) = first_error {
+            return Err(err);
+        }
         Ok(())
     })
     .await
@@ -3741,16 +3759,74 @@ async fn delete_archive_files(record: &ArchivedBtTask) -> Result<()> {
 
 async fn delete_bt_task_inner(
     session: &Arc<Session>,
+    settings: &Arc<RwLock<Settings>>,
     archive: &ArchiveContext,
     info_hash: &str,
     delete_files: bool,
 ) -> Result<()> {
     if let Some(handle) = find_handle(session, info_hash) {
+        if delete_files {
+            // 先记录种子元数据与待删除文件，再只从会话移除任务以释放 librqbit 存储层持有的全部文件句柄。
+            // 随后由本程序显式删除文件：librqbit 自带的 delete_files 会吞掉删除错误，
+            // 文件被占用时任务已经消失但文件仍留在磁盘，造成“同时删除已下载的文件”失效。
+            let output_folder = handle.output_folder().to_path_buf();
+            let mut file_paths: Vec<PathBuf> = Vec::new();
+            let mut is_multi_file = false;
+            let torrent_bytes = handle
+                .with_metadata(|meta| {
+                    is_multi_file = meta.file_infos.len() > 1;
+                    for file in &meta.file_infos {
+                        if !file.attrs.padding {
+                            file_paths.push(output_folder.join(&file.relative_filename));
+                        }
+                    }
+                    meta.torrent_bytes.clone()
+                })
+                .map_err(|_| anyhow!("无法读取种子元数据，未删除任务"))?;
+            let trackers: Vec<String> = handle
+                .shared()
+                .trackers
+                .iter()
+                .map(|url| url.to_string())
+                .filter(|url| {
+                    url.starts_with("http://")
+                        || url.starts_with("https://")
+                        || url.starts_with("udp://")
+                })
+                .collect();
+            session
+                .delete(TorrentIdOrHash::Id(handle.id()), false)
+                .await
+                .map_err(|err| anyhow!("删除失败：{err:#}"))?;
+            if let Err(err) = delete_downloaded_paths(file_paths, output_folder.clone(), is_multi_file).await {
+                // 文件删除失败（最常见原因是文件正被其他程序占用）：按原位置以暂停状态恢复任务，
+                // 避免任务记录消失但文件残留在磁盘上；用户关闭占用程序后可再次删除。
+                let restored = readd_torrent(
+                    session,
+                    settings,
+                    &torrent_bytes,
+                    &output_folder,
+                    &trackers,
+                    true,
+                )
+                .await;
+                let detail = format_error_with_busy_hint(&err);
+                return match restored {
+                    Ok(_) => Err(anyhow!("{detail}；任务已保留，请关闭占用文件的程序后重试")),
+                    Err(restore_err) => Err(anyhow!(
+                        "{detail}；且恢复任务失败：{restore_err:#}"
+                    )),
+                };
+            }
+            // 迁移/校验期间可能同时保留归档占位，这里只清理归档元数据（文件已显式删除）。
+            remove_archive_metadata(archive, info_hash)?;
+            return Ok(());
+        }
         session
-            .delete(TorrentIdOrHash::Id(handle.id()), delete_files)
+            .delete(TorrentIdOrHash::Id(handle.id()), false)
             .await
             .map_err(|err| anyhow!("删除失败：{err:#}"))?;
-        // 迁移/校验期间可能同时保留归档占位，这里只清理归档元数据（文件已由会话删除）。
+        // 迁移/校验期间可能同时保留归档占位，这里只清理归档元数据。
         remove_archive_metadata(archive, info_hash)?;
         return Ok(());
     }
@@ -5060,12 +5136,314 @@ mod tests {
 
         engine
             .runtime()
-            .block_on(delete_bt_task_inner(&engine.session, &engine.archive, &hash, true))
+            .block_on(delete_bt_task_inner(&engine.session, &engine.settings, &engine.archive, &hash, true))
             .unwrap();
         assert!(engine.snapshot().is_empty());
         let content = dir.path.join("downloads").join("sample-release");
         assert!(!content.join("hello.txt").exists());
 
+        drop(engine);
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
+    fn deleting_completed_seeding_bt_task_with_files_removes_downloaded_files() {
+        let dir = TestDir::new("torrent-delete-seeding");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let mut settings = test_settings(&dir.path);
+        settings.stop_seeding = false;
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_torrent(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.torrent_bytes,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        assert_downloaded(&dir.path, &seed);
+        assert!(
+            find_handle(&engine.session, &hash).is_some(),
+            "关闭停止做种后完成任务应留在会话中做种"
+        );
+        let content = dir.path.join("downloads").join("sample-release");
+        engine.delete_task(hash.clone(), true);
+        let started = Instant::now();
+        let mut deleted = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            for event in engine.drain_events() {
+                if let EngineEvent::TaskDeleted { info_hash } = event {
+                    if info_hash == hash {
+                        deleted = true;
+                    }
+                }
+            }
+            if deleted && engine.snapshot().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(deleted, "应收到任务删除事件");
+        assert!(
+            !content.join("hello.txt").exists()
+                && !content.join("sub").join("notes.txt").exists(),
+            "做种中的已完成 BT 任务勾选删除文件时，已下载文件应被删除"
+        );
+        assert!(!content.exists(), "多文件 BT 任务的内容目录应一并清理");
+        drop(engine);
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[test]
+    fn deleting_single_file_bt_task_with_files_removes_downloaded_file() {
+        let dir = TestDir::new("torrent-delete-single");
+        let seed_rt = Runtime::new().unwrap();
+        let tracker = TestTracker::start();
+        let seed_out = dir.path.join("seed-single");
+        fs::create_dir_all(&seed_out).unwrap();
+        let seed_file = seed_out.join("single-movie.bin");
+        let payload: Vec<u8> = (0..300_000usize).map(|i| ((i * 17 + 3) % 251) as u8).collect();
+        fs::write(&seed_file, &payload).unwrap();
+        let (seed_session, torrent_bytes, addr) = seed_rt.block_on(async {
+            let options = SessionOptions {
+                dht: None,
+                disable_trackers: false,
+                listen: Some(ListenerOptions {
+                    listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+                    ipv4_only: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let session = Session::new_with_opts(seed_out.clone(), options)
+                .await
+                .unwrap();
+            let (torrent, handle) = session
+                .create_and_serve_torrent(
+                    &seed_file,
+                    CreateTorrentOptions {
+                        name: None,
+                        trackers: vec![tracker.announce_url()],
+                        piece_length: Some(32 * 1024),
+                    },
+                )
+                .await
+                .unwrap();
+            handle.wait_until_initialized().await.unwrap();
+            let addr = SocketAddr::from(([127, 0, 0, 1], session.listen_addr().unwrap().port()));
+            tracker.set_peer(addr);
+            (session, torrent.as_bytes().unwrap().to_vec(), addr)
+        });
+
+        let mut engine = Engine::new(dir.path.join("data"), test_settings(&dir.path)).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_torrent(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &torrent_bytes,
+                &engine.download_dir(),
+                false,
+                Some(vec![addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 30, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_completed())
+        });
+        wait_archived(&engine, &hash);
+        let downloaded = dir.path.join("downloads").join("single-movie.bin");
+        assert_eq!(fs::read(&downloaded).unwrap(), payload, "单文件种子应下载到默认保存目录");
+
+        engine.delete_task(hash.clone(), true);
+        let started = Instant::now();
+        let mut deleted = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            for event in engine.drain_events() {
+                if let EngineEvent::TaskDeleted { info_hash } = event {
+                    if info_hash == hash {
+                        deleted = true;
+                    }
+                }
+            }
+            if deleted && engine.snapshot().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(deleted, "应收到任务删除事件");
+        assert!(
+            !downloaded.exists(),
+            "单文件 BT 任务勾选删除文件时，已下载文件应被删除"
+        );
+        drop(engine);
+        seed_rt.block_on(seed_session.stop());
+    }
+
+    #[test]
+    fn deleting_active_bt_task_with_files_removes_downloaded_files() {
+        let dir = TestDir::new("torrent-delete-active");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let mut settings = test_settings(&dir.path);
+        settings.download_limit_kib = 32;
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_torrent(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.torrent_bytes,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 20, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.progress_bytes > 0)
+        });
+        engine.pause_task(hash.clone());
+        wait_for(&engine, 10, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_paused())
+        });
+        let content = dir.path.join("downloads").join("sample-release");
+        assert!(
+            content.join("hello.txt").exists() || content.join("sub").join("notes.txt").exists(),
+            "暂停后应存在已下载的部分文件"
+        );
+
+        engine.delete_task(hash.clone(), true);
+        let started = Instant::now();
+        let mut deleted = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            for event in engine.drain_events() {
+                if let EngineEvent::TaskDeleted { info_hash } = event {
+                    if info_hash == hash {
+                        deleted = true;
+                    }
+                }
+            }
+            if deleted && engine.snapshot().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(deleted, "应收到任务删除事件");
+        assert!(
+            !content.join("hello.txt").exists()
+                && !content.join("sub").join("notes.txt").exists(),
+            "同时删除已下载文件时，暂停中的 BT 任务文件应被删除"
+        );
+        assert!(!content.exists(), "多文件 BT 任务的内容目录应一并清理");
+        drop(engine);
+        seed_rt.block_on(seed.session.stop());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn deleting_bt_task_with_locked_file_keeps_task_and_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = TestDir::new("torrent-delete-locked");
+        let seed_rt = Runtime::new().unwrap();
+        let seed = seed_local(&seed_rt, &dir.path);
+        let mut settings = test_settings(&dir.path);
+        settings.download_limit_kib = 32;
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let added = engine
+            .runtime()
+            .block_on(do_add_torrent(
+                &engine.session,
+                &engine.settings,
+                &engine.archive,
+                &seed.torrent_bytes,
+                &engine.download_dir(),
+                false,
+                Some(vec![seed.addr]),
+            ))
+            .unwrap();
+        let hash = added.info_hash.clone();
+        wait_for(&engine, 20, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.progress_bytes > 0)
+        });
+        engine
+            .runtime()
+            .block_on(pause_bt_task(&engine.session, &engine.archive, &hash))
+            .unwrap();
+        wait_for(&engine, 10, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_paused())
+        });
+        let content = dir.path.join("downloads").join("sample-release");
+        let locked_path = content.join("hello.txt");
+        assert!(locked_path.is_file(), "暂停后应存在已下载的部分文件");
+
+        // 模拟正在运行的 exe / 播放器：允许读写共享，但不允许删除。
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0x1 | 0x2)
+            .open(&locked_path)
+            .unwrap();
+
+        engine.delete_task(hash.clone(), true);
+        let message = wait_for_action_failed(&mut engine, 8, "删除任务");
+        assert!(
+            message.contains("占用") || message.contains("使用") || message.contains("重试"),
+            "文件被占用时应返回明确提示，实际：{message}"
+        );
+        let snapshot = wait_for(&engine, 8, |tasks| {
+            tasks
+                .iter()
+                .any(|t| t.info_hash == hash && t.status.is_paused() && !t.is_operating())
+        });
+        assert_eq!(snapshot.len(), 1, "删除文件失败后任务应保留而不是静默消失");
+        assert!(locked_path.exists(), "被占用的文件不应被误删或丢失");
+
+        // 关闭占用程序后重试：任务应正常删除，文件与内容目录一并清理。
+        drop(lock);
+        engine.delete_task(hash.clone(), true);
+        let started = Instant::now();
+        let mut deleted = false;
+        while started.elapsed() < Duration::from_secs(8) {
+            for event in engine.drain_events() {
+                if let EngineEvent::TaskDeleted { info_hash } = event {
+                    if info_hash == hash {
+                        deleted = true;
+                    }
+                }
+            }
+            if deleted && engine.snapshot().is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(deleted, "解除占用后应能成功删除任务");
+        assert!(!locked_path.exists(), "解除占用后已下载文件应被删除");
+        assert!(!content.exists(), "解除占用后任务内容目录应一并清理");
         drop(engine);
         seed_rt.block_on(seed.session.stop());
     }
@@ -5418,11 +5796,16 @@ mod tests {
             .runtime()
             .block_on(delete_bt_task_inner(
                 &engine2.session,
+                &engine2.settings,
                 &engine2.archive,
                 &hash,
                 true,
             ))
             .unwrap();
+        assert!(
+            !moved_root.exists(),
+            "重启后删除已迁移的归档任务并勾选删除文件时，迁移后的目录应被清理"
+        );
         drop(engine2);
         seed_rt.block_on(seed.session.stop());
     }
@@ -5652,7 +6035,7 @@ mod tests {
         let mut settings = test_settings(&dir.path);
         // 关闭「完成后停止做种」，任务完成后会继续做种并留在 librqbit 会话中。
         settings.stop_seeding = false;
-        let engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
         let added = engine
             .runtime()
             .block_on(do_add_magnet(
@@ -6344,7 +6727,7 @@ mod tests {
         let mut settings = test_settings(&dir.path);
         settings.max_concurrent_downloads = 1;
         settings.download_limit_kib = 1;
-        let engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
         for server in &servers {
             engine.add_http(server.url(), engine.download_dir(), false);
         }
@@ -6466,7 +6849,7 @@ mod tests {
         settings.custom_cookie = "SESSION=supersecret-cookie".to_string();
         settings.custom_referer = "https://private.example/ref".to_string();
         settings.custom_user_agent = "SecretAgent/9.9".to_string();
-        let engine = Engine::new(dir.path.join("data"), settings).unwrap();
+        let mut engine = Engine::new(dir.path.join("data"), settings).unwrap();
         let path = engine.export_diagnostics().unwrap();
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("BT Wind 诊断报告"));

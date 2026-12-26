@@ -873,6 +873,25 @@ fn http_link_downloads_and_migrates_via_ui() {
         "迁移成功应弹出提示，实际：{:?}",
         h.app.toast.as_ref().map(|toast| &toast.message)
     );
+
+    // 删除任务时点击开关本体开启“同时删除已下载的文件”，确认后磁盘文件应一并删除。
+    h.idle_frames(2);
+    h.click(1211.0, 785.0);
+    assert!(h.app.delete_dialog.is_some(), "点击删除任务应弹出确认框");
+    h.idle_frames(2);
+    h.click(490.0, 426.0);
+    assert!(
+        h.app.delete_dialog.as_ref().unwrap().delete_files,
+        "点击开关本体应开启同时删除文件"
+    );
+    h.idle_frames(2);
+    h.click(768.0, 522.0);
+    h.wait_for(Duration::from_secs(10), "任务和磁盘文件都应删除", |app| {
+        app.tasks.is_empty()
+            && app.selected_hash.is_none()
+            && !new_path.exists()
+    });
+    assert!(!new_path.exists(), "勾选同时删除文件后，磁盘文件应被删除");
 }
 
 #[test]
