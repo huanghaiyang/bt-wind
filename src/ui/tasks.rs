@@ -305,7 +305,7 @@ impl BtWindApp {
         let mut submit = false;
         let mut open_file = false;
         let save_hint = format!(
-            "选择 .torrent 文件并保存到：{}",
+            "选择一个或多个 .torrent 文件并保存到：{}",
             self.effective_download_dir().display()
         );
         // 打开详情面板或窗口较窄时，隐藏“打开种子”按钮，把空间留给输入框。

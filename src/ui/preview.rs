@@ -450,6 +450,21 @@ impl BtWindApp {
                 let _ = fs::write(&path, preview_torrent_bytes());
                 self.open_add_dialog(Some(path));
             }
+            "add_torrent_multi" => {
+                let dir = self.engine.data_dir();
+                let names = [
+                    "Ubuntu-26.04-desktop-amd64.iso.torrent",
+                    "Arch-Linux-2026.12.01-x86_64.iso.torrent",
+                    "Criterion-Collection-4K.torrent",
+                ];
+                let mut paths = Vec::new();
+                for name in names {
+                    let path = dir.join(name);
+                    let _ = fs::write(&path, preview_torrent_bytes());
+                    paths.push(path);
+                }
+                self.open_add_dialog_with_torrents(&paths);
+            }
             "tasks" => {
                 let tasks = fake_tasks(&download_dir);
                 self.selected_hash = Some(tasks[1].info_hash.clone());

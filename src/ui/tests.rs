@@ -470,6 +470,87 @@ fn dropping_multiple_torrents_keeps_every_parse_job() {
 }
 
 #[test]
+fn batch_enqueue_torrent_paths_adds_all_valid_and_skips_non_torrent() {
+    let mut h = Harness::new("batch-enqueue");
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let first = torrent_dir.join("batch-a.torrent");
+    let second = torrent_dir.join("batch-b.torrent");
+    write_test_torrent_named(&first, "batch-a.bin");
+    write_test_torrent_named(&second, "batch-b.bin");
+    let not_torrent = torrent_dir.join("readme.txt");
+    fs::write(&not_torrent, b"not a torrent").unwrap();
+
+    let target = h.app.effective_download_dir();
+    h.app
+        .enqueue_torrent_paths(&[first, second, not_torrent], target, false);
+    assert_eq!(h.app.pending_labels.len(), 2, "两个合法种子都应加入解析队列");
+    assert!(
+        h.app
+            .toast
+            .as_ref()
+            .is_some_and(|t| t.message.contains("忽略 1 个非 .torrent")),
+        "混入非种子文件时应提示跳过数量"
+    );
+
+    h.wait_for(
+        Duration::from_secs(15),
+        "批量加入的种子都应完成解析并出现在任务列表",
+        |app| app.tasks.len() == 2 && app.pending_labels.is_empty(),
+    );
+    let mut names: Vec<String> = h.app.tasks.iter().map(|task| task.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, vec!["batch-a.bin".to_string(), "batch-b.bin".to_string()]);
+}
+
+#[test]
+fn add_dialog_accepts_multiple_torrents_and_confirm_adds_all() {
+    let mut h = Harness::new("add-dialog-multi");
+    let torrent_dir = h.app.engine.data_dir().join("torrents");
+    fs::create_dir_all(&torrent_dir).unwrap();
+    let info_names = ["dialog-multi-a.bin", "dialog-multi-b.bin", "dialog-multi-c.bin"];
+    let mut dropped: Vec<DroppedFileHandle> = Vec::new();
+    for (idx, name) in info_names.iter().enumerate() {
+        let path = torrent_dir.join(format!("dialog-{idx}.torrent"));
+        write_test_torrent_named(&path, name);
+        dropped.push(Arc::new(TestDroppedFile { path }));
+    }
+
+    // 打开“新建下载”弹窗后一次拖入多个种子：应进入批量模式并列出全部文件。
+    h.shortcut(Key::N, Modifiers::COMMAND);
+    h.frame(vec![], dropped);
+    h.idle();
+    let dialog = h.app.add_dialog.as_ref().expect("弹窗应保持打开");
+    assert_eq!(dialog.tab, AddTab::Torrent);
+    assert!(dialog.is_multi_torrent(), "多个种子应进入批量选择模式");
+    assert_eq!(dialog.torrent_batch.len(), 3);
+    assert_eq!(dialog.torrent_batch[0].name, "dialog-0.torrent");
+    assert!(dialog.torrent_bytes.is_none(), "批量模式不应在界面线程同步解析种子内容");
+    assert!(dialog.torrent_files.is_empty());
+    assert!(dialog.error.is_none());
+
+    // 批量列表有 3 行（3×26 + 42 高），弹窗变高，确认按钮中心 y≈663。
+    h.click(870.0, 663.0);
+    assert!(h.app.add_dialog.is_none(), "确认后弹窗应关闭");
+    assert_eq!(h.app.pending_job_ids.len(), 3, "每个选中的种子都应独立入队");
+
+    h.wait_for(
+        Duration::from_secs(20),
+        "批量确认的种子都应完成解析并进入任务列表",
+        |app| {
+            app.tasks.len() == info_names.len()
+                && app.pending_labels.is_empty()
+                && app.pending_job_ids.is_empty()
+        },
+    );
+    let mut names: Vec<String> = h.app.tasks.iter().map(|task| task.name.clone()).collect();
+    names.sort();
+    let mut expected: Vec<String> = info_names.iter().map(|name| name.to_string()).collect();
+    expected.sort();
+    assert_eq!(names, expected);
+}
+
+#[test]
 fn pending_jobs_are_removed_by_id_when_completed_out_of_order() {
     let mut h = Harness::new("pending-out-of-order");
     h.app.push_pending_job(101, "正在解析种子：big.torrent");
@@ -684,6 +765,7 @@ fn preview_scenarios_render_at_default_and_minimum_sizes() {
         "add_magnet_error",
         "add_magnet_custom",
         "add_torrent",
+        "add_torrent_multi",
         "tasks",
         "sort",
         "sort_menu",

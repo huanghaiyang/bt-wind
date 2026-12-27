@@ -49,8 +49,9 @@ pub struct ParsedTorrent {
     pub file_parse_threads: usize,
 }
 
-/// 从磁盘读取并校验 `.torrent` 文件路径；错误信息直接面向界面展示。
-pub fn read_torrent_file(path: &Path) -> Result<(String, Vec<u8>), String> {
+/// 校验 `.torrent` 文件路径的扩展名、文件类型与大小上限，返回文件名和字节数。
+/// 只读取元数据，不读取种子内容，适合在批量选择多个种子时快速校验。
+pub fn validate_torrent_file(path: &Path) -> Result<(String, u64), String> {
     let is_torrent = path
         .extension()
         .and_then(|ext| ext.to_str())
@@ -70,6 +71,12 @@ pub fn read_torrent_file(path: &Path) -> Result<(String, Vec<u8>), String> {
         .and_then(|name| name.to_str())
         .unwrap_or("未命名.torrent")
         .to_string();
+    Ok((name, meta.len()))
+}
+
+/// 从磁盘读取并校验 `.torrent` 文件路径；错误信息直接面向界面展示。
+pub fn read_torrent_file(path: &Path) -> Result<(String, Vec<u8>), String> {
+    let (name, _) = validate_torrent_file(path)?;
     let bytes = fs::read(path).map_err(|err| format!("读取种子文件失败：{err}"))?;
     Ok((name, bytes))
 }
@@ -278,6 +285,37 @@ mod tests {
         assert!(parse_torrent_bytes(&[]).unwrap_err().to_string().contains("种子文件为空"));
         let err = parse_torrent_bytes(b"not a torrent").unwrap_err().to_string();
         assert!(err.contains("不是有效的 .torrent 文件"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn validate_torrent_file_reports_name_size_and_errors() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("torrent-queue-validate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let wrong = root.join("seed.txt");
+        fs::write(&wrong, b"x").unwrap();
+        assert!(validate_torrent_file(&wrong).unwrap_err().contains(".torrent"));
+        assert!(validate_torrent_file(&root.join("missing.torrent"))
+            .unwrap_err()
+            .contains("无法读取种子文件"));
+
+        let dir_torrent = root.join("folder.torrent");
+        fs::create_dir_all(&dir_torrent).unwrap();
+        assert!(validate_torrent_file(&dir_torrent).unwrap_err().contains("不是文件"));
+
+        let ok = root.join("ok.torrent");
+        fs::write(&ok, b"data").unwrap();
+        assert_eq!(validate_torrent_file(&ok).unwrap(), ("ok.torrent".to_string(), 4));
+
+        let huge = root.join("huge.torrent");
+        let file = fs::File::create(&huge).unwrap();
+        file.set_len(MAX_TORRENT_FILE_BYTES + 1).unwrap();
+        assert!(validate_torrent_file(&huge).unwrap_err().contains("超过 32 MB"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

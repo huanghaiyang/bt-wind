@@ -22,6 +22,13 @@ pub enum AddTab {
     Torrent,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TorrentBatchItem {
+    pub name: String,
+    pub path: PathBuf,
+    pub size: u64,
+}
+
 pub struct AddDialog {
     pub tab: AddTab,
     pub magnet_text: String,
@@ -31,6 +38,8 @@ pub struct AddDialog {
     /// 种子内可选择的文件（原始文件索引, 路径, 大小）；仅多文件种子非空。
     pub torrent_files: Vec<(usize, String, u64)>,
     pub selected_files: HashSet<usize>,
+    /// 一次选择多个种子时的文件列表；单个种子仍走 `torrent_path` / `torrent_bytes`。
+    pub torrent_batch: Vec<TorrentBatchItem>,
     pub target_dir: String,
     /// 设置页中保存的默认下载目录，用于「恢复默认」与提示。
     pub default_dir: PathBuf,
@@ -49,6 +58,7 @@ impl AddDialog {
             torrent_bytes: None,
             torrent_files: Vec::new(),
             selected_files: HashSet::new(),
+            torrent_batch: Vec::new(),
             target_dir: default_dir.to_string_lossy().to_string(),
             default_dir: default_dir.to_path_buf(),
             start_now: true,
@@ -77,9 +87,56 @@ impl AddDialog {
             }
         }
         self.torrent_bytes = Some(bytes);
+        self.torrent_batch.clear();
         self.tab = AddTab::Torrent;
         self.error = None;
         Ok(())
+    }
+
+    /// 载入一个或多个 `.torrent` 文件。只选一个时沿用完整解析与选择性下载；
+    /// 选择多个时只记录路径与大小，确认后交给后台解析队列逐个读取，避免界面线程同步解析大种子。
+    pub fn set_torrent_files(&mut self, paths: &[PathBuf]) -> Result<(), String> {
+        let mut unique = Vec::new();
+        let mut seen = HashSet::new();
+        for path in paths {
+            if seen.insert(path.clone()) {
+                unique.push(path.clone());
+            }
+        }
+        if unique.is_empty() {
+            return Err("请选择 .torrent 格式的种子文件".to_string());
+        }
+        if unique.len() == 1 {
+            return self.set_torrent_file(&unique[0]);
+        }
+        let mut items = Vec::with_capacity(unique.len());
+        for path in unique {
+            let display = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| path.to_string_lossy().to_string());
+            let (name, size) = bt_wind::torrent_queue::validate_torrent_file(&path)
+                .map_err(|err| format!("{display}：{err}"))?;
+            items.push(TorrentBatchItem { name, path, size });
+        }
+        self.torrent_name = None;
+        self.torrent_path = None;
+        self.torrent_bytes = None;
+        self.torrent_files.clear();
+        self.selected_files.clear();
+        self.torrent_batch = items;
+        self.tab = AddTab::Torrent;
+        self.error = None;
+        Ok(())
+    }
+
+    pub fn is_multi_torrent(&self) -> bool {
+        self.torrent_batch.len() > 1
+    }
+
+    pub fn batch_total_bytes(&self) -> u64 {
+        self.torrent_batch.iter().map(|item| item.size).sum()
     }
 
     /// 选择性下载参数：全部选中或不可选择时返回 None。
@@ -150,9 +207,16 @@ impl BtWindApp {
         // 若本帧交互产生了新的错误，下一帧再带着正确高度显示，避免错误条与表单重叠一帧。
         let shown_error = dialog.error.clone();
         let error_extra = if shown_error.is_some() { 46.0 } else { 0.0 };
-        let file_list_h = if dialog.tab == AddTab::Torrent && dialog.torrent_files.len() > 1 {
-            let rows = dialog.torrent_files.len().min(4) as f32;
-            rows * 26.0 + 42.0
+        let batch_selected = dialog.is_multi_torrent();
+        let file_list_h = if dialog.tab == AddTab::Torrent {
+            let rows = if batch_selected {
+                dialog.torrent_batch.len().min(4)
+            } else if dialog.torrent_files.len() > 1 {
+                dialog.torrent_files.len().min(4)
+            } else {
+                0
+            };
+            if rows > 0 { rows as f32 * 26.0 + 42.0 } else { 0.0 }
         } else {
             0.0
         };
@@ -272,7 +336,7 @@ impl BtWindApp {
                     }
                     let helper = match dialog.tab {
                         AddTab::Magnet => "支持 HTTP/HTTPS 直链、磁力链接与 40 位特征码",
-                        AddTab::Torrent => "仅支持 .torrent 种子文件，最大 32 MB",
+                        AddTab::Torrent => "支持多选 · 单个 .torrent 最大 32 MB",
                     };
                     painter.text(
                         pos2(rect.right(), tabs_rect.center().y),
@@ -356,8 +420,33 @@ impl BtWindApp {
                                 ),
                                 StrokeKind::Inside,
                             );
-                            match (&dialog.torrent_name, dialog.torrent_bytes.as_ref()) {
-                                (Some(name), Some(bytes)) => {
+                            let selected_summary: Option<(String, String, String, &str)> = if batch_selected {
+                                let total = dialog.batch_total_bytes();
+                                Some((
+                                    format!("已选择 {} 个种子文件", dialog.torrent_batch.len()),
+                                    format!("共 {}  ·  点击此处可重新选择", format_bytes(total)),
+                                    "将同时加入解析队列，并下载每个种子的全部文件".to_string(),
+                                    "重新选择",
+                                ))
+                            } else {
+                                dialog.torrent_name.as_ref().zip(dialog.torrent_bytes.as_ref()).map(
+                                    |(name, bytes)| {
+                                        let path_line = dialog
+                                            .torrent_path
+                                            .as_ref()
+                                            .map(|p| p.to_string_lossy().to_string())
+                                            .unwrap_or_default();
+                                        (
+                                            name.clone(),
+                                            format!("{}  ·  点击此处可更换种子文件", format_bytes(bytes.len() as u64)),
+                                            path_line,
+                                            "更换文件",
+                                        )
+                                    },
+                                )
+                            };
+                            match selected_summary {
+                                Some((title, size_line, third_line, button_label)) => {
                                     let file_tile = Rect::from_center_size(
                                         pos2(area_rect.left() + 40.0, area_rect.center().y),
                                         vec2(44.0, 44.0),
@@ -381,14 +470,13 @@ impl BtWindApp {
                                         Align2::LEFT_CENTER,
                                         widgets::elide(
                                             &painter,
-                                            name,
+                                            &title,
                                             theme::bold_font(14.0),
                                             text_w,
                                         ),
                                         theme::bold_font(14.0),
                                         theme::TEXT(),
                                     );
-                                    let size_line = format!("{}  ·  点击此处可更换种子文件", format_bytes(bytes.len() as u64));
                                     painter.text(
                                         pos2(text_x, area_rect.center().y + 1.0),
                                         Align2::LEFT_CENTER,
@@ -401,17 +489,12 @@ impl BtWindApp {
                                         theme::font(12.0),
                                         theme::TEXT_SUB(),
                                     );
-                                    let path_line = dialog
-                                        .torrent_path
-                                        .as_ref()
-                                        .map(|p| p.to_string_lossy().to_string())
-                                        .unwrap_or_default();
                                     painter.text(
                                         pos2(text_x, area_rect.center().y + 24.0),
                                         Align2::LEFT_CENTER,
                                         widgets::elide(
                                             &painter,
-                                            &path_line,
+                                            &third_line,
                                             theme::font(11.5),
                                             text_w,
                                         ),
@@ -422,7 +505,7 @@ impl BtWindApp {
                                         ui,
                                         button_rect,
                                         ui.scope_id().with("add_torrent_change"),
-                                        "更换文件",
+                                        button_label,
                                         Some(Icon::Refresh),
                                         ButtonKind::Secondary,
                                         true,
@@ -448,14 +531,14 @@ impl BtWindApp {
                                     painter.text(
                                         pos2(area_rect.center().x, area_rect.center().y + 6.0),
                                         Align2::CENTER_CENTER,
-                                        "点击选择 .torrent 种子文件",
+                                        "点击选择 .torrent 种子文件（可多选）",
                                         theme::bold_font(14.0),
                                         theme::TEXT(),
                                     );
                                     painter.text(
                                         pos2(area_rect.center().x, area_rect.center().y + 30.0),
                                         Align2::CENTER_CENTER,
-                                        "只支持 .torrent 文件，最大 32 MB",
+                                        "支持一次选择多个 .torrent 文件，单个最大 32 MB",
                                         theme::font(12.0),
                                         theme::TEXT_SUB(),
                                     );
@@ -473,16 +556,28 @@ impl BtWindApp {
                             }
 
                             if file_list_h > 0.0 {
-                                paint_torrent_file_picker(
-                                    ui,
-                                    &painter,
-                                    origin,
-                                    w,
-                                    250.0,
-                                    file_list_h,
-                                    &dialog.torrent_files,
-                                    &mut dialog.selected_files,
-                                );
+                                if batch_selected {
+                                    paint_torrent_batch_list(
+                                        ui,
+                                        &painter,
+                                        origin,
+                                        w,
+                                        250.0,
+                                        file_list_h,
+                                        &dialog.torrent_batch,
+                                    );
+                                } else {
+                                    paint_torrent_file_picker(
+                                        ui,
+                                        &painter,
+                                        origin,
+                                        w,
+                                        250.0,
+                                        file_list_h,
+                                        &dialog.torrent_files,
+                                        &mut dialog.selected_files,
+                                    );
+                                }
                             }
                             paint_save_dir_row(
                                 ui,
@@ -552,7 +647,9 @@ impl BtWindApp {
                     );
                     let can_submit = match dialog.tab {
                         AddTab::Magnet => !dialog.magnet_text.trim().is_empty(),
-                        AddTab::Torrent => dialog.torrent_bytes.is_some(),
+                        AddTab::Torrent => {
+                            dialog.torrent_bytes.is_some() || !dialog.torrent_batch.is_empty()
+                        }
                     };
                     if widgets::button_at(
                         ui,
@@ -605,13 +702,13 @@ impl BtWindApp {
                             .and_then(|p| p.parent().map(Path::to_path_buf))
                             .filter(|p| p.is_dir());
                         let mut picker = rfd::FileDialog::new()
-                            .set_title("选择 .torrent 种子文件")
+                            .set_title("选择 .torrent 种子文件（可多选）")
                             .add_filter("BitTorrent 种子文件", &["torrent"]);
                         if let Some(dir) = start_dir {
                             picker = picker.set_directory(dir);
                         }
-                        if let Some(path) = picker.pick_file() {
-                            if let Err(message) = dialog.set_torrent_file(&path) {
+                        if let Some(paths) = picker.pick_files() {
+                            if let Err(message) = dialog.set_torrent_files(&paths) {
                                 dialog.error = Some(message);
                             }
                         }
@@ -1646,6 +1743,96 @@ fn paint_torrent_file_picker(
                         selected.insert(*file_index);
                     }
                 }
+            }
+        });
+}
+
+fn paint_torrent_batch_list(
+    ui: &mut Ui,
+    painter: &egui::Painter,
+    origin: egui::Pos2,
+    w: f32,
+    top: f32,
+    height: f32,
+    items: &[TorrentBatchItem],
+) {
+    let box_rect = Rect::from_min_size(origin + vec2(0.0, top), vec2(w, height));
+    painter.rect_filled(box_rect, 12, theme::SURFACE_ALT());
+    painter.rect_stroke(
+        box_rect,
+        12,
+        Stroke::new(1.0, theme::BORDER()),
+        StrokeKind::Inside,
+    );
+    let header_cy = box_rect.top() + 16.0;
+    painter.text(
+        pos2(box_rect.left() + 12.0, header_cy),
+        Align2::LEFT_CENTER,
+        format!("已选种子文件（{} 个）", items.len()),
+        theme::bold_font(12.5),
+        theme::TEXT(),
+    );
+    let total: u64 = items.iter().map(|item| item.size).sum();
+    painter.text(
+        pos2(box_rect.right() - 12.0, header_cy),
+        Align2::RIGHT_CENTER,
+        format!("共 {}", format_bytes(total)),
+        theme::font(11.5),
+        theme::TEXT_MUTED(),
+    );
+
+    let rows_rect = Rect::from_min_max(
+        pos2(box_rect.left() + 6.0, box_rect.top() + 30.0),
+        pos2(box_rect.right() - 6.0, box_rect.bottom() - 4.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("add_torrent_batch_list")
+            .max_rect(rows_rect)
+            .layout(egui::Layout::top_down(egui::Align::Min)),
+    );
+    child.set_width(rows_rect.width());
+    child.set_height(rows_rect.height());
+    egui::ScrollArea::vertical()
+        .id_salt("add_torrent_batch_scroll")
+        .max_height(rows_rect.height())
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+            for item in items {
+                let row_w = ui.available_width();
+                let (row, resp) = ui.allocate_exact_size(vec2(row_w, 26.0), Sense::hover());
+                let resp = resp.on_hover_text(item.path.display().to_string());
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(row.shrink2(vec2(2.0, 1.0)), 6, theme::SURFACE());
+                }
+                icons::paint(
+                    p,
+                    Rect::from_center_size(pos2(row.left() + 15.0, row.center().y), vec2(13.0, 13.0)),
+                    Icon::File,
+                    theme::TEAL(),
+                    1.6,
+                );
+                let size_text = format_bytes(item.size);
+                let size_font = theme::font(11.5);
+                let size_w = widgets::measure_text(p, &size_text, size_font.clone());
+                let name_x = row.left() + 30.0;
+                let name_w = (row.right() - 10.0 - size_w - 10.0 - name_x).max(40.0);
+                p.text(
+                    pos2(name_x, row.center().y),
+                    Align2::LEFT_CENTER,
+                    widgets::elide(p, &item.name, theme::font(12.0), name_w),
+                    theme::font(12.0),
+                    theme::TEXT(),
+                );
+                p.text(
+                    pos2(row.right() - 10.0, row.center().y),
+                    Align2::RIGHT_CENTER,
+                    size_text,
+                    size_font,
+                    theme::TEXT_MUTED(),
+                );
             }
         });
 }

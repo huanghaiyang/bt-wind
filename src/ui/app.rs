@@ -637,44 +637,78 @@ impl BtWindApp {
         }
         let start_dir = self.engine.download_dir();
         let picked = rfd::FileDialog::new()
-            .set_title("选择 .torrent 种子文件")
+            .set_title("选择 .torrent 种子文件（可多选）")
             .set_directory(&start_dir)
             .add_filter("BitTorrent 种子文件", &["torrent"])
-            .pick_file();
-        if let Some(path) = picked {
-            self.enqueue_torrent_file(&path, target, false);
+            .pick_files();
+        if let Some(paths) = picked {
+            if !paths.is_empty() {
+                self.enqueue_torrent_paths(&paths, target, false);
+            }
         }
     }
 
-    pub(crate) fn enqueue_torrent_file(&mut self, path: &Path, target_dir: PathBuf, paused: bool) {
-        if !is_torrent_path(path) {
+    /// 把一批本地 `.torrent` 文件加入后台解析队列；非种子文件会被跳过并提示。
+    pub(crate) fn enqueue_torrent_paths(
+        &mut self,
+        paths: &[PathBuf],
+        target_dir: PathBuf,
+        paused: bool,
+    ) {
+        let mut queued = 0usize;
+        let mut skipped = 0usize;
+        for path in paths {
+            if !is_torrent_path(path) {
+                skipped += 1;
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("未命名.torrent")
+                .to_string();
+            // 不在界面线程同步读盘/解析；交给引擎的多线程解析队列，批量选择时逐个入队。
+            let job_id = self
+                .engine
+                .add_torrent_file(path.to_path_buf(), target_dir.clone(), paused);
+            self.push_pending_job(job_id, format!("正在解析种子：{name}"));
+            queued += 1;
+        }
+        if queued == 0 {
             self.toast(
-                "仅支持拖入 .torrent 种子文件；下载直链或磁力链接请粘贴到输入框",
+                "仅支持 .torrent 种子文件；下载直链或磁力链接请粘贴到输入框",
                 ToastKind::Error,
             );
             return;
         }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("未命名.torrent")
-            .to_string();
-        // 不在界面线程同步读盘/解析；交给引擎的多线程解析队列，拖动一批种子时逐个入队。
-        let job_id = self
-            .engine
-            .add_torrent_file(path.to_path_buf(), target_dir, paused);
-        self.push_pending_job(job_id, format!("正在解析种子：{name}"));
+        if skipped > 0 {
+            self.toast(
+                format!("已加入 {queued} 个种子，忽略 {skipped} 个非 .torrent 文件"),
+                ToastKind::Info,
+            );
+        }
         self.force_refresh = true;
     }
 
+    pub(crate) fn enqueue_torrent_file(&mut self, path: &Path, target_dir: PathBuf, paused: bool) {
+        self.enqueue_torrent_paths(std::slice::from_ref(&path.to_path_buf()), target_dir, paused);
+    }
+
     pub(crate) fn open_add_dialog(&mut self, torrent_path: Option<PathBuf>) {
+        match torrent_path {
+            Some(path) => self.open_add_dialog_with_torrents(&[path]),
+            None => self.open_add_dialog_with_torrents(&[]),
+        }
+    }
+
+    pub(crate) fn open_add_dialog_with_torrents(&mut self, torrent_paths: &[PathBuf]) {
         let default_dir = self.engine.download_dir();
         let mut dialog = AddDialog::new(&default_dir);
         if let Some(custom) = self.quick_target_dir.as_ref() {
             dialog.target_dir = custom.to_string_lossy().to_string();
         }
-        if let Some(path) = torrent_path {
-            if let Err(message) = dialog.set_torrent_file(&path) {
+        if !torrent_paths.is_empty() {
+            if let Err(message) = dialog.set_torrent_files(torrent_paths) {
                 self.toast(message, ToastKind::Error);
             }
         }
@@ -727,26 +761,33 @@ impl BtWindApp {
                 }
             }
             AddTab::Torrent => {
-                let only_files = match dialog.only_files() {
-                    Ok(list) => list,
-                    Err(message) => {
-                        dialog.error = Some(message);
+                if dialog.torrent_batch.len() > 1 {
+                    // 一次选择多个种子：按文件路径全部交给后台解析队列，并沿用统一的保存位置与开始方式。
+                    let paths: Vec<PathBuf> = dialog.torrent_batch.drain(..).map(|item| item.path).collect();
+                    self.page = Page::All;
+                    self.enqueue_torrent_paths(&paths, target_dir, !dialog.start_now);
+                } else {
+                    let only_files = match dialog.only_files() {
+                        Ok(list) => list,
+                        Err(message) => {
+                            dialog.error = Some(message);
+                            self.add_dialog = Some(dialog);
+                            return;
+                        }
+                    };
+                    let Some(bytes) = dialog.torrent_bytes.take() else {
+                        dialog.error = Some("请先选择一个 .torrent 种子文件".to_string());
                         self.add_dialog = Some(dialog);
                         return;
-                    }
-                };
-                let Some(bytes) = dialog.torrent_bytes.take() else {
-                    dialog.error = Some("请先选择一个 .torrent 种子文件".to_string());
-                    self.add_dialog = Some(dialog);
-                    return;
-                };
-                let name = dialog
-                    .torrent_name
-                    .clone()
-                    .unwrap_or_else(|| "种子文件".to_string());
-                self.page = Page::All;
-                let job_id = self.engine.add_torrent_with_files(bytes, target_dir, !dialog.start_now, only_files);
-                self.push_pending_job(job_id, format!("正在解析种子：{name}"));
+                    };
+                    let name = dialog
+                        .torrent_name
+                        .clone()
+                        .unwrap_or_else(|| "种子文件".to_string());
+                    self.page = Page::All;
+                    let job_id = self.engine.add_torrent_with_files(bytes, target_dir, !dialog.start_now, only_files);
+                    self.push_pending_job(job_id, format!("正在解析种子：{name}"));
+                }
             }
         }
         self.force_refresh = true;
@@ -881,17 +922,44 @@ impl BtWindApp {
         {
             return;
         }
+        let mut torrents: Vec<PathBuf> = Vec::new();
+        let mut has_non_torrent = false;
         for file in dropped {
             let path = file.path().to_path_buf();
-            self.handle_dropped_path(&path);
+            if is_torrent_path(&path) {
+                torrents.push(path);
+            } else {
+                has_non_torrent = true;
+            }
         }
+        if has_non_torrent {
+            self.toast(
+                "仅支持拖入 .torrent 种子文件；下载直链或磁力链接请粘贴到输入框",
+                ToastKind::Info,
+            );
+        }
+        if torrents.is_empty() {
+            return;
+        }
+        if let Some(dialog) = self.add_dialog.as_mut() {
+            if let Err(message) = dialog.set_torrent_files(&torrents) {
+                self.toast(message, ToastKind::Error);
+            }
+            return;
+        }
+        let target = self.effective_download_dir();
+        if let Err(err) = bt_wind::Settings::validate_download_dir(&target) {
+            self.toast(format!("保存位置不可用：{err:#}"), ToastKind::Error);
+            return;
+        }
+        self.enqueue_torrent_paths(&torrents, target, false);
     }
 
     /// 处理单个被拖入窗口的文件路径。
     pub(crate) fn handle_dropped_path(&mut self, path: &Path) {
         if is_torrent_path(path) {
             if let Some(dialog) = self.add_dialog.as_mut() {
-                if let Err(message) = dialog.set_torrent_file(path) {
+                if let Err(message) = dialog.set_torrent_files(std::slice::from_ref(&path.to_path_buf())) {
                     self.toast(message, ToastKind::Error);
                 }
             } else {
