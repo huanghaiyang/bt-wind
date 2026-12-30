@@ -964,7 +964,10 @@ impl BtWindApp {
                     (Some(ia), Some(ib)) => ia.cmp(&ib),
                     (Some(_), None) => std::cmp::Ordering::Greater,
                     (None, Some(_)) => std::cmp::Ordering::Less,
-                    (None, None) => b.id.cmp(&a.id),
+                    (None, None) => b
+                        .added_at
+                        .cmp(&a.added_at)
+                        .then_with(|| a.info_hash.cmp(&b.info_hash)),
                 }
             });
         } else {
@@ -973,14 +976,16 @@ impl BtWindApp {
             tasks.sort_by(|a, b| {
                 let primary = compare_task_field(sort, a, b);
                 let primary = if desc { primary.reverse() } else { primary };
-                // 主排序字段相同时，新添加的任务排在前面，保证顺序稳定可预期。
-                primary.then_with(|| b.id.cmp(&a.id))
+                // 主排序字段相同时，新添加的任务排在前面；再用特征码兜底保证顺序确定。
+                primary
+                    .then_with(|| b.added_at.cmp(&a.added_at))
+                    .then_with(|| a.info_hash.cmp(&b.info_hash))
             });
         }
         tasks
     }
 
-    fn finish_drag_reorder(&mut self, target_hash: Option<&str>) {
+    pub(crate) fn finish_drag_reorder(&mut self, target_hash: Option<&str>) {
         if !self.manual_task_sort() {
             self.dragging_task = None;
             self.drag_target = None;
@@ -1004,9 +1009,15 @@ impl BtWindApp {
         let Some(source_pos) = hashes.iter().position(|h| h == &source) else {
             return;
         };
+        let Some(original_target_pos) = hashes.iter().position(|h| h == target) else {
+            return;
+        };
+        let moving_down = source_pos < original_target_pos;
         hashes.remove(source_pos);
         if let Some(target_pos) = hashes.iter().position(|h| h == target) {
-            hashes.insert(target_pos, source);
+            // 向下拖拽时插到目标卡片之后，向上拖拽时插到目标卡片之前，与鼠标落点方向一致。
+            let insert_pos = if moving_down { target_pos + 1 } else { target_pos };
+            hashes.insert(insert_pos, source);
         } else {
             hashes.push(source);
         }
@@ -1163,7 +1174,7 @@ impl BtWindApp {
         let hovered = row_response.hovered();
         let style = task_status_style(task);
 
-        // 拖拽排序：仅在手动排序模式下生效；按住卡片上下拖动，松开后把源任务插到目标位置之前。
+        // 拖拽排序：仅在手动排序模式下生效；按住卡片上下拖动，松开后按拖动方向插到目标卡片之前或之后。
         let manual_sort = self.manual_task_sort();
         if manual_sort && self.dragging_task.is_some() {
             let pointer_down = ui.input(|i| i.pointer.primary_down());
@@ -1759,7 +1770,10 @@ fn compare_task_field(sort: TaskSort, a: &TaskView, b: &TaskView) -> std::cmp::O
     use std::cmp::Ordering;
     match sort {
         TaskSort::Manual => Ordering::Equal,
-        TaskSort::AddedTime => a.id.cmp(&b.id),
+        TaskSort::AddedTime => a
+            .added_at
+            .cmp(&b.added_at)
+            .then_with(|| a.info_hash.cmp(&b.info_hash)),
         TaskSort::Name => a
             .name
             .to_lowercase()

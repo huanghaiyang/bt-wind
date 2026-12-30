@@ -36,6 +36,7 @@ fn base_task(id: usize, seed: u8, name: &str, status: TaskStatus, download_dir: 
     };
     TaskView {
         id,
+        added_at: id as u64 * 1_000,
         info_hash: fake_hash(seed),
         name: name.to_string(),
         status,
@@ -239,6 +240,7 @@ fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     let completed_total = 312_000_000u64;
     let completed = TaskView {
         id: 1_000_002,
+        added_at: 1_000_002_000,
         info_hash: "http-1000002".to_string(),
         name: completed_name.to_string(),
         status: TaskStatus::Completed,
@@ -273,6 +275,7 @@ fn fake_http_tasks(download_dir: &std::path::Path) -> Vec<TaskView> {
     let downloading_progress = 514_000_000u64;
     let downloading = TaskView {
         id: 1_000_001,
+        added_at: 1_000_001_000,
         info_hash: "http-1000001".to_string(),
         name: downloading_name.to_string(),
         status: TaskStatus::Downloading,

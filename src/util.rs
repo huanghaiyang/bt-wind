@@ -133,6 +133,25 @@ pub fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// 当前 Unix 时间戳（毫秒），用于记录任务的真实添加时间。
+pub fn unix_now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// 读取文件/目录的最后修改时间（Unix 毫秒）；旧版任务记录缺少添加时间时用它回填。
+pub fn file_mtime_millis(path: &Path) -> Option<u64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as u64)
+}
+
 /// 阻塞式计算文件 SHA-256（流式读取，不把大文件一次性读入内存）。
 pub fn sha256_file_blocking(path: &Path, mut on_progress: impl FnMut(u64)) -> Result<String> {
     let mut file = retry_file_io(|| fs::File::open(path))

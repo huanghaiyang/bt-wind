@@ -36,8 +36,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-/// HTTP 任务的 id 从 100 万起，保证在「按 id 倒序」的任务列表里新任务靠前，
-/// 也不会与 librqbit 分配的从小到大的 BT 任务 id 冲突。
+/// HTTP 任务的 id 从 100 万起，保证不会与 librqbit 分配的 BT 任务 id 冲突。
 const HTTP_TASK_ID_BASE: usize = 1_000_000;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 const RESPONSE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -256,6 +255,9 @@ pub(crate) struct SegmentRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct HttpRecord {
     pub id: usize,
+    /// 任务添加时间（Unix 毫秒）；旧版记录为 0，加载时按文件/记录时间回填。
+    #[serde(default)]
+    pub added_at: u64,
     /// 用户输入的原始下载地址。
     pub url: String,
     pub name: String,
@@ -431,6 +433,7 @@ impl HttpTask {
         }]);
         TaskView {
             id: rec.id,
+            added_at: rec.added_at,
             info_hash: self.info_hash(),
             name: rec.name.clone(),
             status,
@@ -502,6 +505,20 @@ impl HttpManager {
             let _ = events_tx.send(EngineEvent::Notice { message });
         }
 
+        // 旧版记录缺少添加时间时，按下载文件（不存在则按记录文件）的修改时间回填并落盘。
+        let records_mtime = crate::util::file_mtime_millis(&records_path);
+        let now_millis = crate::util::unix_now_millis();
+        let mut backfilled = false;
+        for record in &mut records {
+            if record.added_at == 0 {
+                record.added_at = crate::util::file_mtime_millis(&record.file_path)
+                    .or(records_mtime)
+                    .unwrap_or(now_millis)
+                    .max(1);
+                backfilled = true;
+            }
+        }
+
         let mut max_id = HTTP_TASK_ID_BASE;
         for record in &records {
             max_id = max_id.max(record.id);
@@ -521,7 +538,7 @@ impl HttpManager {
         let initial_settings = settings.read().map(|s| s.clone()).unwrap_or_default();
         let client = build_client(&initial_settings);
 
-        Arc::new(Self {
+        let manager = Arc::new(Self {
             data_dir,
             records_path,
             client: RwLock::new(client),
@@ -530,7 +547,11 @@ impl HttpManager {
             settings,
             events_tx,
             traffic,
-        })
+        });
+        if backfilled {
+            manager.persist();
+        }
+        manager
     }
 
     /// 当前 HTTP 客户端（内部为 Arc，克隆开销很低）。
@@ -2836,6 +2857,7 @@ pub(crate) async fn add_http_task(
     let id = manager.next_id.fetch_add(1, Ordering::SeqCst);
     let record = HttpRecord {
         id,
+        added_at: crate::util::unix_now_millis().max(1),
         url: trimmed.to_string(),
         name: final_name.clone(),
         target_dir,
@@ -3018,5 +3040,46 @@ mod tests {
         let cleaned = sanitize_file_name(&long);
         assert!(cleaned.chars().count() <= 180);
         assert!(cleaned.ends_with(".gz"));
+    }
+
+    #[test]
+    fn legacy_http_record_backfills_added_at_and_persists() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("http-added-at-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data_dir = root.join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let file_path = root.join("video.mp4");
+        fs::write(&file_path, b"x").unwrap();
+        let legacy = serde_json::json!([{
+            "id": 1_000_000,
+            "url": "http://example.com/video.mp4",
+            "name": "video.mp4",
+            "target_dir": root,
+            "file_path": file_path,
+            "total_bytes": 1,
+            "downloaded_bytes": 1,
+            "paused": false,
+            "completed": true,
+            "error": null
+        }]);
+        fs::write(data_dir.join("http_tasks.json"), serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let settings = Arc::new(RwLock::new(Settings {
+            download_dir: root.join("downloads"),
+            ..Settings::default()
+        }));
+        let (events_tx, _events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let traffic = Arc::new(TrafficStore::load(&data_dir));
+        let manager = HttpManager::load(data_dir.clone(), settings, events_tx, traffic);
+        let tasks = manager.snapshot();
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].added_at > 0, "旧 HTTP 任务应回填添加时间");
+        let saved: Vec<HttpRecord> =
+            serde_json::from_str(&fs::read_to_string(data_dir.join("http_tasks.json")).unwrap()).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].added_at, tasks[0].added_at, "回填后的添加时间应落盘");
+        let _ = fs::remove_dir_all(&root);
     }
 }

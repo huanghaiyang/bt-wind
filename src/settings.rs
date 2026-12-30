@@ -27,7 +27,7 @@ pub enum CloseAction {
 pub enum TaskSort {
     /// 手动拖拽顺序（默认）。
     Manual,
-    /// 按添加时间（任务编号）排序。
+    /// 按添加时间排序。
     AddedTime,
     /// 按任务名称排序。
     Name,

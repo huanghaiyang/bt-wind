@@ -192,6 +192,9 @@ impl FileView {
 #[derive(Debug, Clone)]
 pub struct TaskView {
     pub id: usize,
+    /// 任务真实添加时间（Unix 毫秒）。`id` 只是 librqbit 会话内句柄编号，跨重启会复用、重复，
+    /// 不能用来表示添加时间；排序与界面均使用本字段。
+    pub added_at: u64,
     pub info_hash: String,
     pub name: String,
     pub status: TaskStatus,
@@ -353,6 +356,9 @@ struct ArchivedBtFile {
 struct ArchivedBtTask {
     id: usize,
     info_hash: String,
+    /// 任务最初添加时间（Unix 毫秒）；旧版归档记录为 0，启动加载时按归档种子文件时间回填。
+    #[serde(default)]
+    added_at: u64,
     name: String,
     is_multi_file: bool,
     output_folder: PathBuf,
@@ -372,6 +378,9 @@ struct ArchiveContext {
     file_views: Arc<RwLock<HashMap<String, Arc<Vec<FileView>>>>>,
     /// 仅影响列表显示的任务别名（不重命名磁盘文件）。
     aliases: Arc<RwLock<HashMap<String, String>>>,
+    /// BT 任务真实添加时间（info_hash → Unix 毫秒），活跃、暂停与归档任务共用，
+    /// 独立于 librqbit 会复用的会话句柄编号，保证跨重启排序稳定。
+    added_times: Arc<RwLock<HashMap<String, u64>>>,
 }
 
 /// 并发队列与限速调度共享状态。
@@ -445,6 +454,66 @@ impl ArchiveContext {
             .read()
             .map(|guard| guard.contains_key(info_hash))
             .unwrap_or(false)
+    }
+
+    /// 解析 BT 任务添加时间：优先归档记录，其次时间表；缺失时写入 `fallback`
+    ///（旧版任务用会话/归档种子文件修改时间回填）并持久化，避免每次快照重复推断。
+    fn resolve_added_at(&self, info_hash: &str, fallback: u64) -> u64 {
+        if let Ok(records) = self.records.read() {
+            if let Some(record) = records.get(info_hash) {
+                if record.added_at > 0 {
+                    return record.added_at;
+                }
+            }
+        }
+        if let Ok(guard) = self.added_times.read() {
+            if let Some(&stamp) = guard.get(info_hash) {
+                if stamp > 0 {
+                    return stamp;
+                }
+            }
+        }
+        let stamp = if fallback > 0 {
+            fallback
+        } else {
+            crate::util::unix_now_millis()
+        };
+        if let Ok(mut guard) = self.added_times.write() {
+            if let Some(&existing) = guard.get(info_hash) {
+                if existing > 0 {
+                    return existing;
+                }
+            }
+            guard.insert(info_hash.to_string(), stamp);
+            if let Err(err) = save_added_times(&self.data_dir, &guard) {
+                tracing::warn!(error = %err, "保存 BT 任务添加时间失败");
+            }
+        }
+        stamp
+    }
+
+    /// 新任务成功加入会话后记录其添加时间；已存在的时间不覆盖（校验/修复重加时保留原值）。
+    fn record_added_time(&self, info_hash: &str, added_at: u64) {
+        let Ok(mut guard) = self.added_times.write() else {
+            return;
+        };
+        if guard.contains_key(info_hash) {
+            return;
+        }
+        guard.insert(info_hash.to_string(), added_at.max(1));
+        if let Err(err) = save_added_times(&self.data_dir, &guard) {
+            tracing::warn!(error = %err, "保存 BT 任务添加时间失败");
+        }
+    }
+
+    fn forget_added_time(&self, info_hash: &str) {
+        if let Ok(mut guard) = self.added_times.write() {
+            if guard.remove(info_hash).is_some() {
+                if let Err(err) = save_added_times(&self.data_dir, &guard) {
+                    tracing::warn!(error = %err, "保存 BT 任务添加时间失败");
+                }
+            }
+        }
     }
 
     fn torrent_path(&self, info_hash: &str) -> PathBuf {
@@ -563,6 +632,30 @@ impl ArchiveContext {
 }
 
 const TASK_ALIASES_FILE: &str = "task_aliases.json";
+const TASK_ADDED_TIMES_FILE: &str = "task_added_times.json";
+
+fn load_added_times(data_dir: &Path) -> HashMap<String, u64> {
+    fs::read_to_string(data_dir.join(TASK_ADDED_TIMES_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<HashMap<String, u64>>(&text).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, stamp)| *stamp > 0)
+        .collect()
+}
+
+fn save_added_times(data_dir: &Path, times: &HashMap<String, u64>) -> Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let text = serde_json::to_string_pretty(times).context("序列化任务添加时间失败")?;
+    let path = data_dir.join(TASK_ADDED_TIMES_FILE);
+    let tmp = data_dir.join("task_added_times.json.tmp");
+    fs::write(&tmp, text).context("写入任务添加时间失败")?;
+    if fs::rename(&tmp, &path).is_err() {
+        fs::write(&path, serde_json::to_string_pretty(times)?)?;
+        let _ = fs::remove_file(&tmp);
+    }
+    Ok(())
+}
 
 fn load_aliases(data_dir: &Path) -> HashMap<String, String> {
     fs::read_to_string(data_dir.join(TASK_ALIASES_FILE))
@@ -659,6 +752,7 @@ impl Engine {
             completed: bt_completed,
             file_views: Arc::new(RwLock::new(HashMap::new())),
             aliases: Arc::new(RwLock::new(load_aliases(&data_dir))),
+            added_times: Arc::new(RwLock::new(load_added_times(&data_dir))),
         };
         let queue = Arc::new(QueueState::default());
         sync_completed_cache_with_archive(&archive);
@@ -2426,6 +2520,7 @@ fn archived_task_view(
 ) -> TaskView {
     let mut view = TaskView {
         id: record.id,
+        added_at: record.added_at,
         info_hash: record.info_hash.clone(),
         name: record.name.clone(),
         status: TaskStatus::Completed,
@@ -2512,6 +2607,8 @@ fn snapshot_from_session(
             }
         }
         let mut view = observation.view;
+        let fallback = bt_task_fallback_added_at(&archive.data_dir, &hash);
+        view.added_at = archive.resolve_added_at(&hash, fallback);
         match &verify_state {
             VerifyState::Checking => {
                 // 校验期间保持任务停留在已完成列表，进度使用 librqbit 初始化的已校验字节数。
@@ -2819,16 +2916,43 @@ fn save_bt_completed(data_dir: &Path, completed: &HashSet<String>) {
 fn load_bt_archive(data_dir: &Path) -> HashMap<String, ArchivedBtTask> {
     let path = data_dir.join(BT_ARCHIVE_FILE);
     let mut records = HashMap::new();
-    let Ok(text) = fs::read_to_string(path) else {
+    let Ok(text) = fs::read_to_string(&path) else {
         return records;
     };
     let Ok(list) = serde_json::from_str::<Vec<ArchivedBtTask>>(&text) else {
         return records;
     };
-    for record in list {
-        records.insert(record.info_hash.clone(), record);
+    let mut list = list;
+    let mut changed = false;
+    let archive_json_mtime = crate::util::file_mtime_millis(&path);
+    for record in &mut list {
+        if record.added_at == 0 {
+            let torrent_mtime =
+                crate::util::file_mtime_millis(&data_dir.join(BT_ARCHIVE_DIR).join(format!("{}.torrent", record.info_hash)));
+            record.added_at = torrent_mtime
+                .or(archive_json_mtime)
+                .unwrap_or_else(crate::util::unix_now_millis)
+                .max(1);
+            changed = true;
+        }
+        records.insert(record.info_hash.clone(), record.clone());
+    }
+    if changed {
+        let _ = save_bt_archive(data_dir, &records);
     }
     records
+}
+
+/// 旧版 BT 任务缺少添加时间时的回填依据：优先取会话种子文件修改时间，其次归档种子文件/归档索引时间。
+fn bt_task_fallback_added_at(data_dir: &Path, info_hash: &str) -> u64 {
+    crate::util::file_mtime_millis(&session_dir(data_dir).join(format!("{info_hash}.torrent")))
+        .or_else(|| {
+            crate::util::file_mtime_millis(
+                &data_dir.join(BT_ARCHIVE_DIR).join(format!("{info_hash}.torrent")),
+            )
+        })
+        .or_else(|| crate::util::file_mtime_millis(&data_dir.join(BT_ARCHIVE_FILE)))
+        .unwrap_or_else(crate::util::unix_now_millis)
 }
 
 fn save_bt_archive(data_dir: &Path, records: &HashMap<String, ArchivedBtTask>) -> Result<()> {
@@ -2959,9 +3083,11 @@ async fn archive_completed_handle(
         .collect();
     trackers.sort();
 
+    let added_at = archive.resolve_added_at(&info_hash, 0);
     let record = ArchivedBtTask {
         id: handle.id(),
         info_hash: info_hash.clone(),
+        added_at,
         name,
         is_multi_file,
         output_folder,
@@ -3682,6 +3808,7 @@ async fn check_latest_release(http: &HttpManager) -> Result<Option<String>> {
 
 fn remove_archive_metadata(archive: &ArchiveContext, info_hash: &str) -> Result<()> {
     archive.remove_save(info_hash)?;
+    archive.forget_added_time(info_hash);
     let torrent_path = archive.torrent_path(info_hash);
     if torrent_path.exists() {
         let _ = fs::remove_file(&torrent_path);
@@ -3993,6 +4120,7 @@ async fn do_add_magnet(
             if paused {
                 pause_handle(session, &handle).await?;
             }
+            archive.record_added_time(&info_hash_string, crate::util::unix_now_millis());
             spawn_completion_watcher(
                 session.clone(),
                 settings.clone(),
@@ -4041,6 +4169,9 @@ async fn do_add_magnet(
     if let Some(handle) = added.handle.as_ref() {
         if paused && !added.already_managed {
             pause_handle(session, handle).await?;
+        }
+        if !added.already_managed {
+            archive.record_added_time(&added.info_hash, crate::util::unix_now_millis());
         }
         spawn_completion_watcher(
             session.clone(),
@@ -4152,6 +4283,10 @@ async fn do_add_parsed_torrent(
     if let Some(handle) = added.handle.as_ref() {
         if paused && !added.already_managed {
             pause_handle(session, handle).await?;
+        }
+        if !added.already_managed {
+            // 放在暂停请求之后记录，避免落盘耗时让“以暂停状态添加”的任务先下载部分分片。
+            archive.record_added_time(&added.info_hash, crate::util::unix_now_millis());
         }
         spawn_completion_watcher(
             session.clone(),
@@ -4501,6 +4636,7 @@ fn observe_task_view(handle: &ManagedTorrentHandle, completed_hint: bool) -> Tas
     TaskViewObservation {
         view: TaskView {
             id: handle.id(),
+            added_at: 0,
             info_hash,
             name,
             status,
@@ -6892,5 +7028,67 @@ mod tests {
         assert!(cleared.days.is_empty());
         let reloaded = TrafficStore::load(&dir.path.join("data")).snapshot();
         assert!(reloaded.days.is_empty(), "清空统计应立即写入磁盘");
+    }
+
+    #[test]
+    fn legacy_bt_archive_backfills_added_time_and_timestamp_map_persists() {
+        let dir = TestDir::new("archive-added-at");
+        let data = dir.path.join("data");
+        let archive_dir = data.join(BT_ARCHIVE_DIR);
+        fs::create_dir_all(&archive_dir).unwrap();
+        let old_hash = "a".repeat(40);
+        let new_hash = "b".repeat(40);
+        fs::write(archive_dir.join(format!("{old_hash}.torrent")), b"old").unwrap();
+        std::thread::sleep(Duration::from_millis(40));
+        fs::write(archive_dir.join(format!("{new_hash}.torrent")), b"new").unwrap();
+        let make_record = |hash: &str, name: &str| ArchivedBtTask {
+            id: 0,
+            info_hash: hash.to_string(),
+            added_at: 0,
+            name: name.to_string(),
+            is_multi_file: false,
+            output_folder: dir.path.join("downloads"),
+            total_bytes: 1,
+            uploaded_bytes: 0,
+            files: Vec::new(),
+            trackers: Vec::new(),
+        };
+        let mut legacy = serde_json::to_value(vec![
+            make_record(&old_hash, "old"),
+            make_record(&new_hash, "new"),
+        ])
+        .unwrap();
+        // 模拟旧版本归档文件：记录里没有 added_at 字段。
+        for item in legacy.as_array_mut().unwrap() {
+            item.as_object_mut().unwrap().remove("added_at");
+        }
+        fs::write(data.join(BT_ARCHIVE_FILE), serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+        let loaded = load_bt_archive(&data);
+        let old = loaded.get(&old_hash).unwrap();
+        let new = loaded.get(&new_hash).unwrap();
+        assert!(old.added_at > 0, "旧归档应根据种子文件时间回填添加时间");
+        assert!(new.added_at > old.added_at, "回填后的时间应能区分新旧任务");
+        let persisted: Vec<ArchivedBtTask> =
+            serde_json::from_str(&fs::read_to_string(data.join(BT_ARCHIVE_FILE)).unwrap()).unwrap();
+        assert!(persisted.iter().all(|record| record.added_at > 0));
+        assert_eq!(persisted.len(), 2, "回填不应改变归档任务数量");
+
+        let archive = ArchiveContext {
+            data_dir: data.clone(),
+            records: Arc::new(RwLock::new(loaded)),
+            completed: Arc::new(RwLock::new(HashSet::new())),
+            file_views: Arc::new(RwLock::new(HashMap::new())),
+            aliases: Arc::new(RwLock::new(HashMap::new())),
+            added_times: Arc::new(RwLock::new(load_added_times(&data))),
+        };
+        let hash = "c".repeat(40);
+        assert_eq!(archive.resolve_added_at(&hash, 12_345_678), 12_345_678);
+        assert_eq!(archive.resolve_added_at(&hash, 999), 12_345_678, "已有时间不应被后续回填覆盖");
+        assert_eq!(load_added_times(&data).get(&hash), Some(&12_345_678));
+        archive.record_added_time(&hash, 777);
+        assert_eq!(archive.resolve_added_at(&hash, 0), 12_345_678, "记录添加时间不应覆盖已有时间");
+        archive.forget_added_time(&hash);
+        assert!(load_added_times(&data).get(&hash).is_none(), "删除任务后应清理添加时间");
     }
 }

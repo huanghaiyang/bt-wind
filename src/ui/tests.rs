@@ -1392,3 +1392,59 @@ fn task_sort_menu_selects_field_and_direction_button_flips() {
     assert_eq!(h.app.task_sort, TaskSort::Manual, "应切回手动排序");
     assert!(!h.app.task_sort_desc, "手动排序不保留升降序状态");
 }
+
+#[test]
+fn task_added_time_sort_uses_real_timestamp_when_ids_collide() {
+    let mut h = Harness::new("task-sort-added-at");
+    h.app.apply_preview("tasks");
+    // 模拟真实重启/归档后的数据：librqbit 会话句柄 id 会复用、重复，并且与添加顺序无关。
+    let mut tasks = h.app.tasks.clone();
+    tasks.sort_by_key(|task| task.added_at);
+    for task in &mut tasks {
+        task.id = 0;
+    }
+    h.app.tasks = tasks;
+
+    h.app.apply_task_sort(TaskSort::AddedTime, true);
+    let desc = h.app.filtered_tasks();
+    assert_eq!(desc[0].name, "Ubuntu 26.04 LTS Desktop amd64.iso", "添加时间降序应按真实添加时间取最新任务");
+    assert!(
+        desc.windows(2).all(|w| w[0].added_at >= w[1].added_at),
+        "添加时间降序必须单调不增"
+    );
+
+    h.app.apply_task_sort(TaskSort::AddedTime, false);
+    let asc = h.app.filtered_tasks();
+    assert_eq!(asc[0].name, "示例：损坏的种子文件", "添加时间升序应按真实添加时间取最早任务");
+    assert!(
+        asc.windows(2).all(|w| w[0].added_at <= w[1].added_at),
+        "添加时间升序必须单调不减"
+    );
+}
+
+#[test]
+fn manual_drag_reorder_inserts_after_target_when_dragging_down() {
+    let mut h = Harness::new("task-drag-order");
+    h.app.apply_preview("tasks");
+    h.app.apply_task_sort(TaskSort::Manual, false);
+    let initial: Vec<String> = h.app.filtered_tasks().into_iter().map(|t| t.info_hash).collect();
+    assert!(initial.len() >= 3);
+
+    // 向下拖到紧邻的下一张卡片：应落到目标之后，形成交换而不是位置不变。
+    h.app.dragging_task = Some(initial[0].clone());
+    h.app.finish_drag_reorder(Some(initial[1].as_str()));
+    let after_down: Vec<String> = h.app.filtered_tasks().into_iter().map(|t| t.info_hash).collect();
+    assert_eq!(after_down[0], initial[1], "向下拖拽后原第二项应排到第一");
+    assert_eq!(after_down[1], initial[0], "向下拖拽后原第一项应落到目标卡片之后");
+
+    // 向上拖到更靠前的卡片：应插到目标卡片之前。
+    h.app.dragging_task = Some(initial[2].clone());
+    h.app.finish_drag_reorder(Some(initial[1].as_str()));
+    let after_up: Vec<String> = h.app.filtered_tasks().into_iter().map(|t| t.info_hash).collect();
+    let pos_second = after_up.iter().position(|h| h == &initial[1]).unwrap();
+    let pos_third = after_up.iter().position(|h| h == &initial[2]).unwrap();
+    let pos_first = after_up.iter().position(|h| h == &initial[0]).unwrap();
+    assert!(pos_third < pos_second, "向上拖拽应插到目标卡片之前");
+    assert!(pos_second < pos_first);
+    assert_eq!(h.app.engine.settings().task_order, after_up);
+}
