@@ -286,7 +286,9 @@ impl BtWindApp {
             theme::bold_font(27.0),
             style.accent,
         );
-        let amount_label = if task.is_verifying() {
+        let amount_label = if task.migrating {
+            "已迁移"
+        } else if task.is_verifying() {
             "已校验"
         } else {
             "已下载"
@@ -301,7 +303,17 @@ impl BtWindApp {
         } else {
             None
         };
-        let right_text = if let Some(text) = failed_summary {
+        let right_text = if task.migrating {
+            if task.migrate_total_bytes > 0 {
+                format!(
+                    "已迁移 {} / {}",
+                    format_bytes(task.migrate_bytes),
+                    format_bytes(task.migrate_total_bytes)
+                )
+            } else {
+                "正在准备迁移文件…".to_string()
+            }
+        } else if let Some(text) = failed_summary {
             text
         } else if is_http {
             if task.total_bytes > 0 {
@@ -338,6 +350,7 @@ impl BtWindApp {
         if show_progress {
             let bar_rect = Rect::from_min_size(pos2(px, card.top() + 58.0), vec2(pw, 8.0));
             let phase = if (matches!(task.status, TaskStatus::Downloading) && !task.finished)
+                || task.migrating
                 || task.is_verifying()
                 || task.is_updating()
             {
@@ -345,7 +358,14 @@ impl BtWindApp {
             } else {
                 None
             };
-            widgets::paint_progress(&painter, bar_rect, task.progress, style.accent, theme::SLATE_SOFT(), phase);
+            widgets::paint_progress(
+                &painter,
+                bar_rect,
+                if task.migrating { task.migrate_progress } else { task.progress },
+                style.accent,
+                theme::SLATE_SOFT(),
+                phase,
+            );
         } else {
             let (note, color) = match &task.verify {
                 VerifyState::Failed { .. } => (
@@ -374,48 +394,63 @@ impl BtWindApp {
         }
 
         let row_y = card.top() + 96.0;
-        let down_text = format!("↓ {}", format_speed(task.download_bps));
-        let down_color = if task.download_bps > 0 { theme::PRIMARY_TEXT() } else { theme::TEXT_MUTED() };
-        painter.text(
-            pos2(px, row_y),
-            Align2::LEFT_CENTER,
-            &down_text,
-            theme::bold_font(12.5),
-            down_color,
-        );
-        if is_http {
-            let http_meta = if let Some(secs) = task.eta_secs {
-                format!("剩余 {}", format_eta(secs))
-            } else if task.total_bytes == 0 && matches!(task.status, TaskStatus::Downloading) {
-                "大小未知".to_string()
+        if task.migrating {
+            let tip = if task.migrate_total_bytes > 0 {
+                format!("正在移动文件到新位置  ·  {}", task_percent_text(task))
             } else {
-                "直链下载".to_string()
+                "正在扫描待迁移的文件…".to_string()
             };
             painter.text(
-                pos2(card.right() - 14.0, row_y),
-                Align2::RIGHT_CENTER,
-                widgets::elide(&painter, &http_meta, theme::font(11.5), pw * 0.4),
-                theme::font(11.5),
-                theme::TEXT_SUB(),
+                pos2(px, row_y),
+                Align2::LEFT_CENTER,
+                widgets::elide(&painter, &tip, theme::bold_font(12.5), pw),
+                theme::bold_font(12.5),
+                theme::PURPLE(),
             );
         } else {
-            let up_text = format!("↑ {}", format_speed(task.upload_bps));
-            let up_color = if task.upload_bps > 0 { theme::TEAL() } else { theme::TEXT_MUTED() };
+            let down_text = format!("↓ {}", format_speed(task.download_bps));
+            let down_color = if task.download_bps > 0 { theme::PRIMARY_TEXT() } else { theme::TEXT_MUTED() };
             painter.text(
-                pos2(px + pw * 0.5, row_y),
+                pos2(px, row_y),
                 Align2::LEFT_CENTER,
-                &up_text,
-                theme::font(12.5),
-                up_color,
+                &down_text,
+                theme::bold_font(12.5),
+                down_color,
             );
-            let nodes_text = format!("{} 节点在线", task.peers_live);
-            painter.text(
-                pos2(card.right() - 14.0, row_y),
-                Align2::RIGHT_CENTER,
-                widgets::elide(&painter, &nodes_text, theme::font(11.5), pw * 0.36),
-                theme::font(11.5),
-                theme::TEXT_SUB(),
-            );
+            if is_http {
+                let http_meta = if let Some(secs) = task.eta_secs {
+                    format!("剩余 {}", format_eta(secs))
+                } else if task.total_bytes == 0 && matches!(task.status, TaskStatus::Downloading) {
+                    "大小未知".to_string()
+                } else {
+                    "直链下载".to_string()
+                };
+                painter.text(
+                    pos2(card.right() - 14.0, row_y),
+                    Align2::RIGHT_CENTER,
+                    widgets::elide(&painter, &http_meta, theme::font(11.5), pw * 0.4),
+                    theme::font(11.5),
+                    theme::TEXT_SUB(),
+                );
+            } else {
+                let up_text = format!("↑ {}", format_speed(task.upload_bps));
+                let up_color = if task.upload_bps > 0 { theme::TEAL() } else { theme::TEXT_MUTED() };
+                painter.text(
+                    pos2(px + pw * 0.5, row_y),
+                    Align2::LEFT_CENTER,
+                    &up_text,
+                    theme::font(12.5),
+                    up_color,
+                );
+                let nodes_text = format!("{} 节点在线", task.peers_live);
+                painter.text(
+                    pos2(card.right() - 14.0, row_y),
+                    Align2::RIGHT_CENTER,
+                    widgets::elide(&painter, &nodes_text, theme::font(11.5), pw * 0.36),
+                    theme::font(11.5),
+                    theme::TEXT_SUB(),
+                );
+            }
         }
 
         ui.add_space(12.0);
@@ -671,7 +706,9 @@ impl BtWindApp {
         ui.add_space(12.0);
 
         // ---------- 信息格 ----------
-        let eta_text = if task.is_verifying() || task.is_updating() {
+        let eta_text = if task.migrating {
+            "迁移中".to_string()
+        } else if task.is_verifying() || task.is_updating() {
             "—".to_string()
         } else if task.status.is_completed() {
             "已完成".to_string()
@@ -1112,11 +1149,16 @@ impl BtWindApp {
 
         if task.migrating {
             let id = ui.scope_id().with(("details_migrating", task.info_hash.as_str()));
+            let label = if task.migrate_total_bytes > 0 {
+                format!("正在迁移位置 {}…", task_percent_text(task))
+            } else {
+                "正在迁移位置…".to_string()
+            };
             let _ = widgets::button_at(
                 ui,
                 main_rect,
                 id,
-                "正在迁移位置…",
+                &label,
                 Some(Icon::Loader),
                 ButtonKind::Secondary,
                 false,

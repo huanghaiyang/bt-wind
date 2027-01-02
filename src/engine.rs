@@ -6,8 +6,8 @@ use crate::{
     },
     traffic::{TrafficSnapshot, TrafficStore},
     util::{
-        format_error_with_busy_hint, kib_to_bps_limit, move_path_blocking, remove_path_blocking,
-        unix_now,
+        format_error_with_busy_hint, kib_to_bps_limit, move_path_blocking,
+        move_path_blocking_with_progress, remove_path_blocking, unix_now,
     },
 };
 use anyhow::{Context, Result, anyhow, bail};
@@ -224,6 +224,10 @@ pub struct TaskView {
     pub has_metadata: bool,
     /// 正在后台迁移已下载的文件到新位置。
     pub migrating: bool,
+    /// 迁移进度（0.0 ~ 1.0）、已迁移字节与待迁移总字节；仅 `migrating` 为 true 时有效。
+    pub migrate_progress: f32,
+    pub migrate_bytes: u64,
+    pub migrate_total_bytes: u64,
     /// 文件完整性校验状态。
     pub verify: VerifyState,
     /// 在线更新状态（BT 任务为 NotSupported）。
@@ -247,9 +251,9 @@ impl TaskView {
         self.update.is_checking()
     }
 
-    /// 是否应展示进度条：未完成任务，或已完成任务正在校验 / 更新。
+    /// 是否应展示进度条：未完成任务，或已完成任务正在迁移 / 校验 / 更新。
     pub fn shows_progress(&self) -> bool {
-        !self.finished || self.is_verifying() || self.is_updating()
+        !self.finished || self.migrating || self.is_verifying() || self.is_updating()
     }
 
     /// 正在执行不可打断的维护操作（迁移、校验、更新、修复重新下载）。
@@ -1795,6 +1799,9 @@ impl Engine {
 
         let mut placeholder = view.clone();
         placeholder.migrating = true;
+        placeholder.migrate_progress = 0.0;
+        placeholder.migrate_bytes = 0;
+        placeholder.migrate_total_bytes = 0;
         {
             let Ok(mut guard) = self.migrations.write() else {
                 let _ = self.events_tx.send(EngineEvent::ActionFailed {
@@ -1821,13 +1828,44 @@ impl Engine {
         let migrations = self.migrations.clone();
         let tx = self.events_tx.clone();
         let refresh_thread = self.snapshot_thread.clone();
+        let refresh_for_progress = refresh_thread.clone();
         let kind = view.kind;
         let hash_for_task = info_hash.clone();
+        let progress_hash = info_hash.clone();
+        let progress_migrations = migrations.clone();
         self.runtime().spawn(async move {
+            // 迁移阻塞线程汇报实际已移动字节数，写入占位视图并唤醒快照线程，
+            // 界面上的进度条、百分比与已迁移字节随之实时更新。
+            let mut emitted = false;
+            let mut last_emit = Instant::now();
+            let on_progress = move |moved: u64, total: u64| {
+                let finished = total > 0 && moved >= total;
+                if emitted && !finished && last_emit.elapsed() < Duration::from_millis(80) {
+                    return;
+                }
+                emitted = true;
+                last_emit = Instant::now();
+                if let Ok(mut guard) = progress_migrations.write() {
+                    if let Some(view) = guard.get_mut(&progress_hash) {
+                        view.migrate_bytes = moved;
+                        view.migrate_total_bytes = total.max(moved);
+                        view.migrate_progress = if total > 0 {
+                            (moved as f64 / total as f64).clamp(0.0, 1.0) as f32
+                        } else if moved > 0 {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                    }
+                }
+                if let Some(thread) = &refresh_for_progress {
+                    thread.unpark();
+                }
+            };
             let result = if kind == TaskKind::Http {
-                migrate_http_task(&http, &hash_for_task, &target_dir).await
+                migrate_http_task(&http, &hash_for_task, &target_dir, on_progress).await
             } else if archive.contains(&hash_for_task) && find_handle(&session, &hash_for_task).is_none() {
-                migrate_archived_bt_task(&archive, &hash_for_task, &target_dir).await
+                migrate_archived_bt_task(&archive, &hash_for_task, &target_dir, on_progress).await
             } else {
                 migrate_bt_task(
                     &session,
@@ -1835,6 +1873,7 @@ impl Engine {
                     &archive,
                     &hash_for_task,
                     &target_dir,
+                    on_progress,
                 )
                 .await
             };
@@ -2426,7 +2465,11 @@ fn spawn_snapshot_thread(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                thread::park_timeout(Duration::from_millis(200));
+                let migrating = migrations
+                    .read()
+                    .map(|guard| !guard.is_empty())
+                    .unwrap_or(false);
+                thread::park_timeout(Duration::from_millis(if migrating { 80 } else { 200 }));
             }
             // 线程即将退出时再把最后的采样与待保存账本落盘。
             sample_bt_traffic(&session, &traffic);
@@ -2544,6 +2587,9 @@ fn archived_task_view(
         seeding: false,
         has_metadata: true,
         migrating: false,
+        migrate_progress: 0.0,
+        migrate_bytes: 0,
+        migrate_total_bytes: 0,
         verify: verify.clone(),
         update: UpdateState::NotSupported,
         queued: false,
@@ -3112,12 +3158,16 @@ async fn archive_completed_handle(
 }
 
 /// 迁移 HTTP 直链任务的文件。
-async fn migrate_http_task(
+async fn migrate_http_task<F>(
     http: &Arc<HttpManager>,
     info_hash: &str,
     target_dir: &Path,
-) -> Result<String> {
-    let (name, destination, moved) = http.migrate_task(info_hash, target_dir).await?;
+    on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
+    let (name, destination, moved) = http.migrate_task(info_hash, target_dir, on_progress).await?;
     let target_display = destination
         .parent()
         .unwrap_or(target_dir)
@@ -3132,13 +3182,17 @@ async fn migrate_http_task(
 
 /// 迁移 BT 任务：从 librqbit 会话移除旧记录（不删文件），移动文件后以新的
 /// output_folder 重新加入会话，使 fastresume 与重启后的保存位置同步更新。
-async fn migrate_bt_task(
+async fn migrate_bt_task<F>(
     session: &Arc<Session>,
     settings: &Arc<RwLock<Settings>>,
     archive: &ArchiveContext,
     info_hash: &str,
     target_dir: &Path,
-) -> Result<String> {
+    on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
     let target_dir = Settings::validate_download_dir(target_dir)?;
     let handle = find_handle(session, info_hash)
         .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
@@ -3224,7 +3278,7 @@ async fn migrate_bt_task(
     let source_owned = source.clone();
     let dest_owned = destination.clone();
     let move_result = tokio::task::spawn_blocking(move || {
-        move_path_blocking(&source_owned, &dest_owned)
+        move_path_blocking_with_progress(&source_owned, &dest_owned, on_progress)
     })
     .await
     .map_err(|err| anyhow!("迁移线程异常：{err}"))?;
@@ -3292,11 +3346,15 @@ async fn migrate_bt_task(
 
 /// 迁移已归档的 BT 任务：归档任务已没有活动的 librqbit 会话句柄，
 /// 直接移动磁盘文件并更新归档中的保存位置，继续保持文件句柄释放状态。
-async fn migrate_archived_bt_task(
+async fn migrate_archived_bt_task<F>(
     archive: &ArchiveContext,
     info_hash: &str,
     target_dir: &Path,
-) -> Result<String> {
+    on_progress: F,
+) -> Result<String>
+where
+    F: FnMut(u64, u64) + Send + 'static,
+{
     let target_dir = Settings::validate_download_dir(target_dir)?;
     let record = archive
         .get(info_hash)
@@ -3355,9 +3413,11 @@ async fn migrate_archived_bt_task(
 
     let source_owned = source.clone();
     let dest_owned = destination.clone();
-    tokio::task::spawn_blocking(move || move_path_blocking(&source_owned, &dest_owned))
-        .await
-        .map_err(|err| anyhow!("迁移线程异常：{err}"))??;
+    tokio::task::spawn_blocking(move || {
+        move_path_blocking_with_progress(&source_owned, &dest_owned, on_progress)
+    })
+    .await
+    .map_err(|err| anyhow!("迁移线程异常：{err}"))??;
 
     let mut updated = archive
         .get(info_hash)
@@ -4660,6 +4720,9 @@ fn observe_task_view(handle: &ManagedTorrentHandle, completed_hint: bool) -> Tas
             seeding,
             has_metadata,
             migrating: false,
+            migrate_progress: 0.0,
+            migrate_bytes: 0,
+            migrate_total_bytes: 0,
             verify: VerifyState::NotChecked,
             update: UpdateState::NotSupported,
             queued: false,

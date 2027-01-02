@@ -4,7 +4,8 @@ use crate::{
     traffic::TrafficStore,
     util::{
         FILE_BUSY_HINT, file_io_error, format_bytes, is_file_busy_chain, is_file_busy_error,
-        move_path_blocking, perform_after_complete, retry_file_io, sha256_file_blocking,
+        move_path_blocking_with_progress, perform_after_complete, retry_file_io,
+        sha256_file_blocking,
         unique_file_path, unix_now,
     },
 };
@@ -457,6 +458,9 @@ impl HttpTask {
             url: rec.url.clone(),
             is_multi_file: false,
             migrating: false,
+            migrate_progress: 0.0,
+            migrate_bytes: 0,
+            migrate_total_bytes: 0,
             verify,
             update,
             queued: false,
@@ -800,11 +804,16 @@ impl HttpManager {
     }
 
     /// 将已完成的 HTTP 任务文件迁移到新的目标目录，更新记录并返回 (名称, 新文件路径, 是否发生移动)。
-    pub(crate) async fn migrate_task(
+    /// `on_progress(已迁移字节, 总字节)` 用于向界面汇报实时迁移进度。
+    pub(crate) async fn migrate_task<F>(
         &self,
         info_hash: &str,
         target_dir: &Path,
-    ) -> Result<(String, PathBuf, bool)> {
+        on_progress: F,
+    ) -> Result<(String, PathBuf, bool)>
+    where
+        F: FnMut(u64, u64) + Send + 'static,
+    {
         let task = self
             .find(info_hash)
             .ok_or_else(|| anyhow!("任务不存在或已被删除"))?;
@@ -841,9 +850,11 @@ impl HttpManager {
         }
         let source_owned = source.clone();
         let dest_owned = destination.clone();
-        tokio::task::spawn_blocking(move || move_path_blocking(&source_owned, &dest_owned))
-            .await
-            .map_err(|err| anyhow!("迁移线程异常：{err}"))??;
+        tokio::task::spawn_blocking(move || {
+            move_path_blocking_with_progress(&source_owned, &dest_owned, on_progress)
+        })
+        .await
+        .map_err(|err| anyhow!("迁移线程异常：{err}"))??;
         {
             let mut rec = lock(&task.record);
             rec.file_path = destination.clone();

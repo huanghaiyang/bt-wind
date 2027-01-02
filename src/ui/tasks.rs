@@ -190,7 +190,13 @@ pub(crate) fn task_status_style(task: &TaskView) -> StatusStyle {
 }
 
 pub(crate) fn task_percent_text(task: &TaskView) -> String {
-    if task.is_verifying() || task.is_updating() {
+    if task.migrating {
+        if task.migrate_total_bytes == 0 && task.migrate_bytes == 0 && task.migrate_progress <= 0.0 {
+            "—".to_string()
+        } else {
+            percent_text(task.migrate_progress, task.migrate_progress >= 1.0)
+        }
+    } else if task.is_verifying() || task.is_updating() {
         percent_text(task.progress, false)
     } else if task.finished {
         "100%".to_string()
@@ -1342,7 +1348,8 @@ impl BtWindApp {
                     pos2(content_left, bar_y - 3.0),
                     pos2(bar_right, bar_y + 3.0),
                 );
-                let animated = matches!(task.status, TaskStatus::Downloading) && !task.finished
+                let animated = (matches!(task.status, TaskStatus::Downloading) && !task.finished)
+                    || task.migrating
                     || task.is_verifying()
                     || task.is_updating();
                 let phase = if animated {
@@ -1353,7 +1360,7 @@ impl BtWindApp {
                 widgets::paint_progress(
                     painter,
                     bar_rect,
-                    task.progress,
+                    if task.migrating { task.migrate_progress } else { task.progress },
                     style.accent,
                     theme::SLATE_SOFT(),
                     phase,
@@ -1363,7 +1370,17 @@ impl BtWindApp {
 
         // 元信息行
         let meta_font = theme::font(12.0);
-        let meta_text = if !task.has_metadata {
+        let meta_text = if task.migrating {
+            if task.migrate_total_bytes > 0 {
+                format!(
+                    "已迁移 {} / {}",
+                    format_bytes(task.migrate_bytes),
+                    format_bytes(task.migrate_total_bytes)
+                )
+            } else {
+                "正在准备迁移文件…".to_string()
+            }
+        } else if !task.has_metadata {
             "正在获取种子信息…".to_string()
         } else if task.kind == TaskKind::Http {
             if task.total_bytes > 0 {
@@ -1817,15 +1834,19 @@ fn paint_task_summary(
     let color_muted = theme::TEXT_MUTED();
 
     if task.migrating {
+        let text = if task.migrate_total_bytes > 0 {
+            format!(
+                "正在迁移位置  ·  {} / {}",
+                format_bytes(task.migrate_bytes),
+                format_bytes(task.migrate_total_bytes)
+            )
+        } else {
+            "正在迁移位置，请稍候…".to_string()
+        };
         painter.text(
             pos2(left, center_y),
             Align2::LEFT_CENTER,
-            widgets::elide(
-                painter,
-                "正在迁移位置，请稍候…",
-                bold.clone(),
-                right - left,
-            ),
+            widgets::elide(painter, &text, bold.clone(), right - left),
             bold,
             theme::PURPLE(),
         );

@@ -1448,3 +1448,37 @@ fn manual_drag_reorder_inserts_after_target_when_dragging_down() {
     assert!(pos_second < pos_first);
     assert_eq!(h.app.engine.settings().task_order, after_up);
 }
+
+#[test]
+fn migrating_task_shows_migration_progress_in_card_and_details() {
+    let mut h = Harness::new("migrate-progress-ui");
+    h.app.apply_preview("tasks");
+    let mut task = h
+        .app
+        .tasks
+        .iter()
+        .find(|task| task.status.is_completed())
+        .cloned()
+        .expect("预览任务应包含已完成任务");
+    task.migrating = true;
+    task.migrate_progress = 0.0;
+    task.migrate_bytes = 0;
+    task.migrate_total_bytes = 0;
+    assert!(task.shows_progress(), "迁移中的已完成任务应显示进度条");
+    assert_eq!(
+        super::tasks::task_percent_text(&task),
+        "—",
+        "尚未拿到总字节时显示占位符"
+    );
+
+    task.migrate_total_bytes = 4_000_000;
+    task.migrate_bytes = 1_700_000;
+    task.migrate_progress = task.migrate_bytes as f32 / task.migrate_total_bytes as f32;
+    assert_eq!(super::tasks::task_percent_text(&task), "42.5%");
+    h.app.selected_hash = Some(task.info_hash.clone());
+    h.app.tasks = vec![task];
+    h.idle_frames(3);
+    assert!(h.app.tasks[0].migrating);
+    assert_eq!(h.app.tasks[0].migrate_bytes, 1_700_000);
+    assert_eq!(h.app.tasks[0].migrate_total_bytes, 4_000_000);
+}

@@ -2,7 +2,7 @@ use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -265,6 +265,19 @@ pub fn short_hash(hash: &str) -> String {
 /// 在阻塞上下文中移动文件或文件夹：优先原子重命名，跨卷时退回复制后删除源。
 /// 失败时会清理已复制出的目标，尽量保证源数据保持原样。
 pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
+    move_path_blocking_with_progress(source, destination, |_, _| {})
+}
+
+/// 与 [`move_path_blocking`] 相同，但通过 `on_progress(已处理字节, 总字节)` 汇报迁移进度。
+/// 同卷重命名会直接完成（进度从 0 跳到 100%）；跨卷复制时按分块持续汇报实际已复制字节。
+pub fn move_path_blocking_with_progress<F>(
+    source: &Path,
+    destination: &Path,
+    mut on_progress: F,
+) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
     if !source.exists() {
         return Err(anyhow!("源文件不存在：{}", source.display()));
     }
@@ -274,8 +287,13 @@ pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
                 .with_context(|| format!("无法创建目标目录 {}", parent.display()))?;
         }
     }
+    let total_bytes = path_size_bytes(source).unwrap_or(0);
+    on_progress(0, total_bytes);
     match retry_file_io(|| fs::rename(source, destination)) {
-        Ok(()) => Ok(()),
+        Ok(()) => {
+            on_progress(total_bytes, total_bytes);
+            Ok(())
+        }
         Err(rename_err) => {
             if is_file_busy_error(&rename_err) {
                 return Err(anyhow!(
@@ -293,7 +311,10 @@ pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
                     destination.display()
                 ));
             }
-            if let Err(copy_err) = copy_recursive(source, destination) {
+            let mut copied = 0u64;
+            if let Err(copy_err) =
+                copy_recursive_with_progress(source, destination, total_bytes, &mut copied, &mut on_progress)
+            {
                 let _ = remove_path_blocking(destination);
                 let hint = if is_file_busy_chain(&copy_err) {
                     format!("（{FILE_BUSY_HINT}）")
@@ -305,6 +326,7 @@ pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
                     source.display()
                 ));
             }
+            on_progress(copied, total_bytes.max(copied));
             if let Err(remove_err) = remove_path_blocking(source) {
                 let _ = remove_path_blocking(destination);
                 let hint = if is_file_busy_chain(&remove_err) {
@@ -321,7 +343,31 @@ pub fn move_path_blocking(source: &Path, destination: &Path) -> Result<()> {
     }
 }
 
-fn copy_recursive(source: &Path, destination: &Path) -> Result<()> {
+/// 递归统计文件或文件夹的总字节数，用于迁移进度百分比。
+fn path_size_bytes(path: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.is_dir() {
+        let mut total = 0u64;
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            total = total.saturating_add(path_size_bytes(&entry.path()).unwrap_or(0));
+        }
+        Ok(total)
+    } else {
+        Ok(meta.len())
+    }
+}
+
+fn copy_recursive_with_progress<F>(
+    source: &Path,
+    destination: &Path,
+    total: u64,
+    processed: &mut u64,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(u64, u64),
+{
     let meta = fs::symlink_metadata(source)
         .with_context(|| format!("无法读取源路径 {}", source.display()))?;
     if meta.is_dir() {
@@ -331,15 +377,40 @@ fn copy_recursive(source: &Path, destination: &Path) -> Result<()> {
             .with_context(|| format!("无法读取目录 {}", source.display()))?
         {
             let entry = entry.with_context(|| format!("读取目录项失败 {}", source.display()))?;
-            copy_recursive(&entry.path(), &destination.join(entry.file_name()))?;
+            copy_recursive_with_progress(
+                &entry.path(),
+                &destination.join(entry.file_name()),
+                total,
+                processed,
+                on_progress,
+            )?;
         }
         Ok(())
     } else {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        retry_file_io(|| fs::copy(source, destination))
-            .map_err(|err| anyhow!(file_io_error("复制文件失败", source, &err)))?;
+        let mut reader = retry_file_io(|| fs::File::open(source))
+            .map_err(|err| anyhow!(file_io_error("打开文件失败", source, &err)))?;
+        let mut writer = retry_file_io(|| fs::File::create(destination))
+            .map_err(|err| anyhow!(file_io_error("创建目标文件失败", destination, &err)))?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let read = reader
+                .read(&mut buf)
+                .map_err(|err| anyhow!(file_io_error("读取源文件失败", source, &err)))?;
+            if read == 0 {
+                break;
+            }
+            writer
+                .write_all(&buf[..read])
+                .map_err(|err| anyhow!(file_io_error("写入目标文件失败", destination, &err)))?;
+            *processed = processed.saturating_add(read as u64);
+            on_progress((*processed).min(total.max(*processed)), total);
+        }
+        writer.flush()?;
+        drop(writer);
+        let _ = fs::set_permissions(destination, meta.permissions());
         Ok(())
     }
 }
@@ -588,6 +659,54 @@ mod tests {
         move_path_blocking(&source, &destination).unwrap();
         assert_eq!(fs::read(&destination).unwrap(), b"locked-file");
         assert!(!source.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_reports_progress_for_copy_and_rename() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp")
+            .join(format!("util-move-progress-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src/sub")).unwrap();
+        let payload: Vec<u8> = (0..(2 * 1024 * 1024 + 123)).map(|i| (i % 251) as u8).collect();
+        fs::write(root.join("src/sub/large.bin"), &payload).unwrap();
+        fs::write(root.join("src/small.txt"), b"small").unwrap();
+        let total = path_size_bytes(&root.join("src")).unwrap();
+        assert_eq!(total, payload.len() as u64 + 5);
+
+        // 跨卷复制分支：按分块汇报递增的已复制字节，最终到达总字节。
+        let mut events = Vec::new();
+        let mut processed = 0u64;
+        copy_recursive_with_progress(
+            &root.join("src"),
+            &root.join("copied"),
+            total,
+            &mut processed,
+            &mut |done, total| events.push((done, total)),
+        )
+        .unwrap();
+        assert!(events.len() >= 2, "复制大文件时应报告多个进度点：{events:?}");
+        assert!(
+            events.windows(2).all(|w| w[0].0 <= w[1].0),
+            "复制进度应单调不减：{events:?}"
+        );
+        assert_eq!(*events.last().unwrap(), (total, total));
+        assert_eq!(
+            fs::read(root.join("copied/sub/large.bin")).unwrap(),
+            payload
+        );
+
+        // 同卷重命名分支：立即报告 0 与 100%。
+        let mut rename_events = Vec::new();
+        move_path_blocking_with_progress(&root.join("copied"), &root.join("moved"), |done, total| {
+            rename_events.push((done, total))
+        })
+        .unwrap();
+        assert_eq!(rename_events.first().copied(), Some((0, total)));
+        assert_eq!(rename_events.last().copied(), Some((total, total)));
+        assert!(root.join("moved/sub/large.bin").is_file());
         let _ = fs::remove_dir_all(&root);
     }
 }

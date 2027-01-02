@@ -365,7 +365,12 @@ impl BtWindApp {
     }
 
     fn refresh_tasks(&mut self, force: bool) {
-        if force || self.force_refresh || self.last_refresh.elapsed() >= Duration::from_millis(300) {
+        let refresh_ms = if self.tasks.iter().any(|task| task.migrating) {
+            80
+        } else {
+            300
+        };
+        if force || self.force_refresh || self.last_refresh.elapsed() >= Duration::from_millis(refresh_ms) {
             if force || self.force_refresh {
                 self.engine.request_snapshot_refresh();
             }
